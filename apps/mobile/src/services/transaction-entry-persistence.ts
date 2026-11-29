@@ -51,6 +51,12 @@ export type SaveEntryInput = {
 	 * menyertakan category_id hanya bila true (allowlist per user).
 	 */
 	categoryDiscipline?: boolean;
+	/**
+	 * Simpan otomatis tanpa layar review (teks yang sudah jelas). Transaksi seperti
+	 * ini tidak perlu dicek lagi, jadi langsung ditandai final: `is_verified`
+	 * true dan `review_required` false. Tanpa flag ini perilaku lama dipertahankan.
+	 */
+	autoConfirmed?: boolean;
 };
 
 export type SaveEntryResult = {
@@ -134,6 +140,7 @@ function buildDraftPayload(
 	draft: TransactionDraft,
 	categories: CategoryOption[] | undefined,
 	categoryDiscipline?: boolean,
+	autoConfirmed?: boolean,
 ): Record<string, unknown> {
 	const payload: Record<string, unknown> = {
 		wallet_id: draft.walletId,
@@ -148,8 +155,8 @@ function buildDraftPayload(
 		input_type: draft.source,
 		status: "done",
 		raw_input: null,
-		review_required: draft.unresolvedFields.length > 0,
-		is_verified: false,
+		review_required: autoConfirmed ? false : draft.unresolvedFields.length > 0,
+		is_verified: autoConfirmed === true,
 		confidence: draft.confidence,
 	};
 	// P2 category discipline: tulis category_id dari daftar kategori yang
@@ -292,7 +299,12 @@ export async function saveEntry(
 			p_household_id:
 				financeContext.type === "household" ? financeContext.householdId : null,
 			p_drafts: input.drafts.map((draft) =>
-				buildDraftPayload(draft, input.categories, input.categoryDiscipline),
+				buildDraftPayload(
+					draft,
+					input.categories,
+					input.categoryDiscipline,
+					input.autoConfirmed,
+				),
 			),
 		});
 		data = response.data;

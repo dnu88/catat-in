@@ -82,6 +82,8 @@ jest.mock("expo-router", () => ({
 jest.mock("../src/services/transactions", () => ({
 	listTransactions: (...args: unknown[]) => mockListTransactions(...args),
 	deleteTransaction: (...args: unknown[]) => mockDeleteTransaction(...args),
+	confirmTransactionReview: (...args: unknown[]) =>
+		(mockConfirmTransactionReview as unknown as (...inner: unknown[]) => unknown)(...args),
 }));
 
 jest.mock("../src/services/categories", () => ({
@@ -121,6 +123,10 @@ jest.mock("../src/state/report-period", () => {
 		}),
 	};
 });
+
+const mockConfirmTransactionReview = jest.fn(
+	async (_id: string, _context?: unknown): Promise<unknown> => ({ ok: true }),
+);
 
 const mockTransactions = [
 	{
@@ -750,5 +756,30 @@ describe("transaction swipe actions", () => {
 		expect(
 			screen.getByText("Semua transaksi sudah rapi. Kerja bagus!"),
 		).toBeTruthy();
+	});
+});
+
+
+describe("Konfirmasi cepat transaksi yang perlu dicek", () => {
+	beforeEach(() => {
+		jest.clearAllMocks();
+		mockActiveContext = { type: "personal" };
+		mockCanCreate = true;
+		mockListTransactions.mockResolvedValue([
+			{ ...mockTransactions[0], review_required: true, is_verified: false },
+		]);
+	});
+
+	test("satu ketuk 'Benar' menandai transaksi terverifikasi tanpa membuka editor", async () => {
+		const view = render(renderTransactionsTree());
+		const chip = await view.findByTestId("transaction-confirm-tx-1");
+		fireEvent.press(chip);
+		await waitFor(() =>
+			expect(mockConfirmTransactionReview).toHaveBeenCalledWith("tx-1", { type: "personal" }),
+		);
+		await waitFor(() =>
+			expect(view.queryByTestId("transaction-confirm-tx-1")).toBeNull(),
+		);
+		expect(mockPush).not.toHaveBeenCalled();
 	});
 });

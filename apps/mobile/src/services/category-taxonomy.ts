@@ -12,6 +12,7 @@ export type CategoryCanonicalId =
   | 'health'
   | 'entertainment'
   | 'education'
+  | 'investment'
   | 'sport'
   | 'gifts_donations'
   | 'other_expenses'
@@ -120,6 +121,14 @@ export const categoryDefinitions: CategoryDefinition[] = [
     icon: 'graduationCap',
     type: 'expense',
     aliases: ['pendidikan', 'education', 'school'],
+  },
+  {
+    id: 'investment',
+    labels: { id: 'Investasi', en: 'Investment' },
+    helper: { id: 'Reksa dana, saham, deposito, DPLK, emas, crypto.', en: 'Mutual funds, stocks, deposits, pension, gold, crypto.' },
+    icon: 'investment',
+    type: 'expense',
+    aliases: ['investasi', 'investment', 'invest', 'reksa dana', 'reksadana', 'mutual fund', 'mutual funds', 'saham', 'stock', 'stocks', 'deposito', 'deposit', 'dplk', 'obligasi', 'bond', 'bonds', 'emas', 'gold', 'crypto', 'kripto', 'bibit', 'ajaib', 'portofolio', 'portfolio'],
   },
   {
     id: 'sport',

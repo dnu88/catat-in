@@ -23,6 +23,32 @@ describe("transaction text classifier", () => {
 		expect(parseAmountFromTransactionText("bonus 1,5jt")).toBe(1500000);
 	});
 
+	it("breakfast (kata kunci Inggris) langsung jelas → Food & Beverage", () => {
+		const result = classifyTransactionText(
+			"breakfast 56rb",
+			categories,
+			fixedDate,
+			false,
+		);
+		expect(result?.categoryName).toBe("Food & Beverage");
+		expect(result?.confidence).toBeGreaterThanOrEqual(0.85);
+	});
+
+	it("investment/DPLK masuk kategori Investasi, bukan Other expenses", () => {
+		const withInvestment = [
+			...categories,
+			{ id: "cat-inv", name: "Investment", type: "expense" as const },
+		];
+		const result = classifyTransactionText(
+			"Investment DPLK 100rb",
+			withInvestment,
+			fixedDate,
+			false,
+		);
+		expect(result?.categoryName).toBe("Investment");
+		expect(result?.confidence).toBeGreaterThanOrEqual(0.85);
+	});
+
 	it("classifies makan/minum keywords as Food & Beverage", () => {
 		const result = classifyTransactionText(
 			"makan siang di warteg 25rb",

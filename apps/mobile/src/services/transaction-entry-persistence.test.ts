@@ -112,6 +112,36 @@ describe("saveEntry RPC arguments", () => {
 		expect(result.transactions).toHaveLength(1);
 	});
 
+	test("autoConfirmed menandai transaksi auto-save sebagai final, bukan perlu dicek", async () => {
+		await saveEntry({
+			requestId: "req-auto",
+			fingerprint: "fp-auto",
+			context: personalContext,
+			drafts: [draft({ confidence: 0.96 })],
+			wallets,
+			categories,
+			autoConfirmed: true,
+		});
+
+		const [, params] = (supabase.rpc as jest.Mock).mock.calls[0];
+		expect(params.p_drafts[0].is_verified).toBe(true);
+		expect(params.p_drafts[0].review_required).toBe(false);
+	});
+
+	test("tanpa autoConfirmed perilaku lama dipertahankan (belum terverifikasi)", async () => {
+		await saveEntry({
+			requestId: "req-manual",
+			fingerprint: "fp-manual",
+			context: personalContext,
+			drafts: [draft()],
+			wallets,
+			categories,
+		});
+
+		const [, params] = (supabase.rpc as jest.Mock).mock.calls[0];
+		expect(params.p_drafts[0].is_verified).toBe(false);
+	});
+
 	test("calls create_transaction_entry_v2 with the household id for a household save", async () => {
 		await saveEntry({
 			requestId: "req-household",

@@ -39,7 +39,21 @@ export type AutoSaveInput = {
 	validation: DraftValidationContext;
 	/** Minimum confidence required to save without asking. Defaults to the classifier threshold. */
 	minConfidence?: number;
+	/**
+	 * Classifier lokal (deterministik) mengenali kategori yang SAMA dengan draf
+	 * dan yakin. Dipakai untuk kalimat yang jelas ("breakfast 56rb") walau model
+	 * memberi confidence lebih rendah: kata kuncinya sudah cukup tegas untuk
+	 * disimpan tanpa bertanya.
+	 */
+	confirmedByLocalClassifier?: boolean;
 };
+
+/**
+ * Ambang yang dipakai bila classifier lokal sudah mengonfirmasi kategori yang
+ * sama. Masih menuntut kategori spesifik, nominal, dan tanpa field ambigu —
+ * hanya keyakinan model yang dilonggarkan.
+ */
+const LOCAL_CONFIRMED_MIN_CONFIDENCE = 0.7;
 
 const GENERIC_CATEGORY_NAMES = OTHER_CATEGORY_NAMES.map((name) =>
 	name.trim().toLowerCase(),
@@ -95,7 +109,11 @@ export function shouldAutoSaveEntry(input: AutoSaveInput): AutoSaveDecision {
 
 	const confidence =
 		typeof draft.confidence === "number" ? draft.confidence : null;
-	if (confidence == null || confidence < minConfidence) {
+	const effectiveMin =
+		input.confirmedByLocalClassifier === true
+			? Math.min(minConfidence, LOCAL_CONFIRMED_MIN_CONFIDENCE)
+			: minConfidence;
+	if (confidence == null || confidence < effectiveMin) {
 		return { auto: false, reason: "low_confidence" };
 	}
 	if (!allDraftsValid(drafts, input.validation)) {

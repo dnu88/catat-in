@@ -52,6 +52,7 @@ import {
 	useReportPeriod,
 } from "../../src/state/report-period";
 import {
+	confirmTransactionReview,
 	deleteTransaction,
 	listTransactions,
 	type Transaction,
@@ -197,6 +198,8 @@ type TransactionListItem = {
 	onEdit: (item: Transaction) => void;
 	onDelete: (item: Transaction) => void;
 	onToggleSelect: (id: string) => void;
+	/** Satu ketuk "Benar" untuk transaksi yang perlu dicek. */
+	onConfirm: (item: Transaction) => void;
 	selectionMode: boolean;
 	selected: boolean;
 	/** B1: premium presentation tokens are resolved by the screen, never here. */
@@ -214,6 +217,7 @@ function TransactionRow({
 	onEdit,
 	onDelete,
 	onToggleSelect,
+	onConfirm,
 	selectionMode,
 	selected,
 	premium,
@@ -423,6 +427,28 @@ function TransactionRow({
 						<Text style={styles.rowSub}>
 							{localizedCategoryName || "-"} • {formattedDate}
 						</Text>
+						{!selectionMode && isReviewable(item) ? (
+							<Pressable
+								testID={`transaction-confirm-${item.id}`}
+								accessibilityRole="button"
+								accessibilityLabel={
+									isEn ? "Confirm this is correct" : "Konfirmasi sudah benar"
+								}
+								onPress={(event) => {
+									event?.stopPropagation?.();
+									onConfirm(item);
+								}}
+								hitSlop={8}
+								style={({ pressed }) => [
+									styles.rowConfirmChip,
+									pressed && { opacity: 0.7 },
+								]}
+							>
+								<Text style={styles.rowConfirmChipText}>
+									{isEn ? "Looks right" : "Benar"}
+								</Text>
+							</Pressable>
+						) : null}
 					</View>
 					{premium ? (
 						<AmountText
@@ -694,6 +720,25 @@ export default function TransactionsScreen() {
 		]);
 	}, [clearTransactionSelection, deleteTransactionById, isEn, loadTransactions, selectedTransactionIds]);
 
+	const handleConfirmTransaction = useCallback(
+		async (item: Transaction) => {
+			try {
+				await confirmTransactionReview(item.id, activeContext);
+				setTransactions((previous) =>
+					previous.map((tx) =>
+						tx.id === item.id
+							? { ...tx, review_required: false, is_verified: true }
+							: tx,
+					),
+				);
+			} catch {
+				// Gagal menandai: biarkan kartu tetap di antrean supaya user bisa
+				// mencoba lagi atau membuka editor.
+			}
+		},
+		[activeContext],
+	);
+
 	const handleDeleteTransaction = (item: Transaction) => {
 		const title =
 			item.description ||
@@ -746,6 +791,7 @@ export default function TransactionsScreen() {
 			onEdit={handleEditTransaction}
 			onDelete={handleDeleteTransaction}
 			onToggleSelect={toggleTransactionSelection}
+			onConfirm={handleConfirmTransaction}
 			selectionMode={selectedTransactionIds.length > 0}
 			selected={selectedTransactionIds.includes(item.id)}
 			premium={premium}
@@ -1267,6 +1313,21 @@ function createStyles(
 		rowInfo: { flex: 1 },
 		rowTitle: { color: fe.ink, fontSize: 14, fontWeight: "600" },
 		rowMerchant: { color: fe.slate, fontSize: 12, marginTop: 1 },
+		rowConfirmChip: {
+			alignSelf: "flex-start",
+			marginTop: 6,
+			paddingHorizontal: 10,
+			paddingVertical: 5,
+			borderRadius: theme.radius.pill,
+			backgroundColor: fe.paper,
+			borderWidth: 1,
+			borderColor: fe.line,
+		},
+		rowConfirmChipText: {
+			color: fe.ink,
+			fontSize: theme.typography.fontSize.xs,
+			fontWeight: theme.typography.fontWeight.semibold,
+		},
 		rowSub: { color: fe.muted, fontSize: 11, marginTop: 2 },
 		rowAmount: { fontSize: 14, fontWeight: polish ? "600" : "700", marginRight: 8, textAlign: "right" },
 		fab: { position: "absolute", right: 22, bottom: 104, width: 56, height: 56, borderRadius: 28, backgroundColor: fe.ink, alignItems: "center", justifyContent: "center", shadowColor: fe.navy, shadowOpacity: 0.22, shadowRadius: 14, shadowOffset: { width: 0, height: 8 }, elevation: 8 },
