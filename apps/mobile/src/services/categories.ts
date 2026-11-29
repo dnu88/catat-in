@@ -1,6 +1,10 @@
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId } from './currentUser';
-import { getDefaultCategoryCreates, getMissingDefaultCategoryCreates } from './category-taxonomy';
+import {
+  getCategoryCanonicalId,
+  getDefaultCategoryCreates,
+  getMissingDefaultCategoryCreates,
+} from './category-taxonomy';
 
 export interface CategoryCreate {
   name: string;
@@ -118,6 +122,37 @@ async function insertDefaultCategories(categoriesToInsert = defaultCategories): 
   return (response.data ?? []).map(normalizeCategory);
 }
 
+/**
+ * Satu kategori kanonik = satu baris di UI.
+ *
+ * Riwayat: seed lama menulis label Indonesia ("Kartu Kredit") sementara seed
+ * baru menulis label Inggris ("Credit Card"), jadi satu user bisa punya dua
+ * baris untuk kategori yang sama. Kategori kembar itu membuat picker dan
+ * "Kelola budget" menampilkan dua entri identik. Dedup di sini menyembunyikan
+ * baris kedua (data tetap utuh; skrip repair terpisah merapikannya).
+ *
+ * Preferensi: default lebih dulu, lalu baris terlama supaya transaksi lama
+ * tetap menunjuk baris yang ditampilkan.
+ */
+export function dedupeCategoriesByCanonicalId(categories: Category[]): Category[] {
+  const chosen = new Map<string, Category>();
+  for (const category of categories) {
+    const key = getCategoryCanonicalId(category.name) ?? category.name.toLowerCase();
+    const current = chosen.get(key);
+    if (!current) {
+      chosen.set(key, category);
+      continue;
+    }
+    const candidateRank = [category.is_default ? 0 : 1, category.created_at ?? ''] as const;
+    const currentRank = [current.is_default ? 0 : 1, current.created_at ?? ''] as const;
+    const candidateWins =
+      candidateRank[0] < currentRank[0] ||
+      (candidateRank[0] === currentRank[0] && candidateRank[1] < currentRank[1]);
+    if (candidateWins) chosen.set(key, category);
+  }
+  return Array.from(chosen.values());
+}
+
 export async function listCategories(): Promise<Category[]> {
   let response = await supabase
     .from('categories')
@@ -138,17 +173,17 @@ export async function listCategories(): Promise<Category[]> {
     const defaultNames = categories
       .filter((category) => category.is_default === true)
       .map((category) => category.name);
-    if (defaultNames.length === 0) return categories;
+    if (defaultNames.length === 0) return dedupeCategoriesByCanonicalId(categories);
 
     const missingDefaults = getMissingDefaultCategoryCreates(defaultNames);
-    if (missingDefaults.length === 0) return categories;
+    if (missingDefaults.length === 0) return dedupeCategoriesByCanonicalId(categories);
     const inserted = await insertDefaultCategories(missingDefaults);
-    return [...categories, ...inserted].sort((left, right) =>
+    return dedupeCategoriesByCanonicalId([...categories, ...inserted]).sort((left, right) =>
       left.name.localeCompare(right.name),
     );
   }
 
-  return insertDefaultCategories();
+  return dedupeCategoriesByCanonicalId(await insertDefaultCategories());
 }
 
 export async function updateCategory(id: string, updates: Partial<CategoryCreate>): Promise<Category> {

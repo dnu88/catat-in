@@ -316,6 +316,21 @@ export async function updateTransaction(
 	return updated;
 }
 
+/**
+ * Satu ketuk "Benar" untuk transaksi yang perlu dicek: tidak perlu membuka
+ * editor hanya untuk menandai bahwa tebakan AI sudah tepat.
+ */
+export async function confirmTransactionReview(
+	id: string,
+	context: FinanceContext = defaultContext,
+): Promise<Transaction> {
+	return updateTransaction(
+		id,
+		{ review_required: false, is_verified: true },
+		context,
+	);
+}
+
 export async function deleteTransaction(
 	id: string,
 	context: FinanceContext = defaultContext,

@@ -1694,6 +1694,17 @@ export default function CaptureScreen() {
 					// Aturan gagal dimuat → lanjut tanpa aturan (perilaku AI biasa).
 				}
 			}
+			// Kata kunci yang tegas (mis. "breakfast 56rb") sudah cukup untuk
+			// menyimpan tanpa bertanya, walau model memberi confidence lebih
+			// rendah: classifier lokal mengenali kategori yang sama dengan yakin.
+			const localConfirmsCategory =
+				localDrafts.length === 1 &&
+				readyDrafts.length === 1 &&
+				localDrafts[0].confidence >= 0.9 &&
+				areCategoryNamesEquivalent(
+					localDrafts[0].categoryName,
+					readyDrafts[0].category,
+				);
 			// One clear sentence may be written without asking; anything else
 			// stops at review with a reason the user can act on.
 			const autoSaveDecision = shouldAutoSaveEntry({
@@ -1711,6 +1722,7 @@ export default function CaptureScreen() {
 					})),
 					canCreate,
 				},
+				confirmedByLocalClassifier: localConfirmsCategory,
 			});
 			setAutoSaveReason(autoSaveDecision.reason);
 
@@ -1850,6 +1862,10 @@ export default function CaptureScreen() {
 					})),
 					// Saklar rilis 27 Nov: id hanya ditulis bila user allowlist.
 					categoryDiscipline,
+					// Simpan otomatis (teks sudah jelas) = final, tidak masuk antrean
+					// "Perlu dicek" lagi. Sumbernya parameter `auto`, bukan state
+					// (state sudah dimatikan sebelum save dimulai).
+					autoConfirmed: options?.auto === true,
 				});
 				setEntrySaved(result);
 				entryOutcomeUnknownRef.current = false;

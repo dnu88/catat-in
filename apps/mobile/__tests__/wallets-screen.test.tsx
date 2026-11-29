@@ -263,8 +263,9 @@ describe("WalletsScreen", () => {
 			{ id: "w1", name: "BCA Utama", type: "bank", balance: 1000000, is_active: true },
 			{ id: "w2", name: "Tunai lama", type: "cash", balance: 250000, is_active: false },
 		]);
+		let view: ReturnType<typeof renderWallets> | null = null;
 		try {
-			renderWallets();
+			view = renderWallets();
 			const split = await screen.findByTestId("wallets-split-balance");
 			const style = getFlattenedStyle(split) as {
 				color?: string;
@@ -273,6 +274,7 @@ describe("WalletsScreen", () => {
 			expect(style.color).toBe("rgba(255,255,255,0.68)");
 			expect(String(style.fontWeight)).toBe("500");
 		} finally {
+			view?.unmount();
 			if (originalPlatform) Object.defineProperty(Platform, "OS", originalPlatform);
 			flagsGlobal.__KASWISE_FEATURE_FLAGS__ = original;
 		}

@@ -1,5 +1,6 @@
 import {
   createCategory,
+  dedupeCategoriesByCanonicalId,
   listCategories,
   updateCategory,
   updateCategoryVisual,
@@ -8,6 +9,35 @@ import {
 import { supabase } from '../lib/supabase';
 
 jest.mock('../lib/supabase');
+
+describe('dedupeCategoriesByCanonicalId', () => {
+  const base = {
+    user_id: 'user-123',
+    icon: null,
+    color: null,
+    visual_locked_by_user: false,
+    created_at: '2026-01-01T00:00:00Z',
+  };
+
+  test('Kartu Kredit + Credit Card (baris kembar) hanya satu di daftar', () => {
+    const deduped = dedupeCategoriesByCanonicalId([
+      { ...base, id: 'cat-en', name: 'Credit Card', is_default: true, type: 'expense', created_at: '2026-02-01T00:00:00Z' },
+      { ...base, id: 'cat-id', name: 'Kartu Kredit', is_default: true, type: 'expense' },
+    ]);
+    expect(deduped).toHaveLength(1);
+    // Baris default terlama yang dipilih supaya transaksi lama tetap valid.
+    expect(deduped[0].id).toBe('cat-id');
+  });
+
+  test('kategori berbeda tetap utuh', () => {
+    const deduped = dedupeCategoriesByCanonicalId([
+      { ...base, id: 'a', name: 'Groceries', is_default: true, type: 'expense' },
+      { ...base, id: 'b', name: 'Belanja Bulanan', is_default: false, type: 'expense' },
+      { ...base, id: 'c', name: 'Investment', is_default: true, type: 'expense' },
+    ]);
+    expect(deduped.map((c) => c.name).sort()).toEqual(['Groceries', 'Investment']);
+  });
+});
 
 describe('Category Service', () => {
   beforeEach(() => {

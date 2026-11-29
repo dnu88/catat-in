@@ -189,3 +189,61 @@ describe("shouldAutoSaveEntry", () => {
 		).toEqual({ auto: true, reason: null });
 	});
 });
+
+describe("kata kunci jelas boleh disimpan walau model ragu", () => {
+	function draft(overrides: Record<string, unknown> = {}) {
+		return {
+			key: "d1",
+			amount: 56000,
+			category: "Food & Beverage",
+			transactionType: "expense" as const,
+			description: "breakfast",
+			merchant: null,
+			walletId: "w-1",
+			targetWalletId: null,
+			date: "2026-11-29",
+			receiptUrl: null,
+			source: "text" as const,
+			confidence: 0.74,
+			unresolvedFields: [] as string[],
+			extraction: null,
+			...overrides,
+		};
+	}
+
+	const validation = {
+		wallets: [{ id: "w-1", name: "BCA", is_active: true }],
+		categories: [{ name: "Food & Beverage" }, { name: "Other expenses" }],
+		canCreate: true,
+		allowMissingWallet: false,
+	};
+
+	test("classifier lokal mengonfirmasi kategori yang sama → auto", () => {
+		const decision = shouldAutoSaveEntry({
+			source: "text",
+			drafts: [draft()] as never,
+			validation,
+			confirmedByLocalClassifier: true,
+		});
+		expect(decision).toEqual({ auto: true, reason: null });
+	});
+
+	test("tanpa konfirmasi lokal, confidence 0.74 tetap minta review", () => {
+		const decision = shouldAutoSaveEntry({
+			source: "text",
+			drafts: [draft()] as never,
+			validation,
+		});
+		expect(decision).toEqual({ auto: false, reason: "low_confidence" });
+	});
+
+	test("kategori generik tetap tidak auto walau lokal yakin", () => {
+		const decision = shouldAutoSaveEntry({
+			source: "text",
+			drafts: [draft({ category: "Other expenses" })] as never,
+			validation,
+			confirmedByLocalClassifier: true,
+		});
+		expect(decision).toEqual({ auto: false, reason: "generic_category" });
+	});
+});
