@@ -26,6 +26,10 @@ export interface Category {
   name: string;
   icon: string | null;
   color: string | null;
+  /** Induk kategori (dua tingkat). null = induk itu sendiri. */
+  parent_id?: string | null;
+  is_archived?: boolean;
+  merged_into?: string | null;
   visual_locked_by_user: boolean;
   is_default: boolean;
   type: 'income' | 'expense' | null;
@@ -56,6 +60,9 @@ function normalizeCategory(row: any): Category {
     ...row,
     type: row.type ?? null,
     color: row.color ?? null,
+    parent_id: row.parent_id ?? null,
+    is_archived: Boolean(row.is_archived),
+    merged_into: row.merged_into ?? null,
     visual_locked_by_user: Boolean(row.visual_locked_by_user),
   } as Category;
 }

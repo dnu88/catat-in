@@ -57,12 +57,17 @@ import {
 import { EntrySheet } from "../../src/components/transaction-entry/EntrySheet";
 import { entryCopy } from "../../src/components/transaction-entry/copy";
 import { featureFlags } from "../../src/config/features";
+import { getCurrentUserId } from "../../src/services/currentUser";
 
 type CategoryOption = {
 	name: string;
 	icon: KaswiseIconName;
 	type: "expense" | "income";
 	isDefault: boolean;
+	/** id baris kategori (dipakai hierarki). */
+	id?: string;
+	/** Induk kategori (dua tingkat). null/undefined = induk itu sendiri. */
+	parentId?: string | null;
 };
 
 function fallbackCategories(
@@ -242,6 +247,11 @@ export default function TransactionNewScreen() {
 			: "personal";
 
 	const [wallets, setWallets] = useState<Wallet[]>([]);
+	// Flag global ON menyalakan dua tingkat untuk semua; bila allowlist berisi
+	// user, hanya user itu (refine async di bawah).
+	const [hierarchyEnabled, setHierarchyEnabled] = useState(
+		() => featureFlags.categoryHierarchy,
+	);
 	const [categories, setCategories] =
 		useState<CategoryOption[]>(() => fallbackCategories(isEn, theme.mode));
 	const [loading, setLoading] = useState(true);
@@ -288,6 +298,13 @@ export default function TransactionNewScreen() {
 				listWallets(activeContext),
 				listCategories().catch(() => [] as Category[]),
 			]);
+			if (featureFlags.hasCategoryHierarchyUsers()) {
+				void getCurrentUserId()
+					.then((owner) =>
+						setHierarchyEnabled(featureFlags.isCategoryHierarchyUser(owner)),
+					)
+					.catch(() => undefined);
+			}
 			if (!isCurrentRequest()) return;
 
 			const activeWallets = walletData.filter((w) => w.is_active !== false);
@@ -305,6 +322,8 @@ export default function TransactionNewScreen() {
 						: getLocalizedCategoryName(c.name, isEn ? "en" : "id");
 					categoryOptions.push({
 						name: localizedName,
+						id: c.id,
+						parentId: c.parent_id ?? null,
 						icon: resolveCategoryVisual({
 							categoryId: c.id,
 							categoryName: c.name,
@@ -566,6 +585,30 @@ export default function TransactionNewScreen() {
 		}
 		return names;
 	}, [categories, draft.transactionType, draft.category, isEditMode]);
+
+	// Dua tingkat (flag ON): induk tetap + sub user. Flag OFF = daftar datar.
+	const compactCategoryGroups = useMemo(() => {
+		if (!hierarchyEnabled) return null;
+		const options = categories.filter(
+			(option) =>
+				option.type === draft.transactionType &&
+				(isEditMode ? option.isDefault : true),
+		);
+		const parents = options.filter((option) => !option.parentId);
+		const childrenByParent = new Map<string, CategoryOption[]>();
+		for (const option of options) {
+			if (!option.parentId) continue;
+			const bucket = childrenByParent.get(option.parentId) ?? [];
+			bucket.push(option);
+			childrenByParent.set(option.parentId, bucket);
+		}
+		return parents.map((parent) => ({
+			parent,
+			children: (childrenByParent.get(parent.id ?? "") ?? []).sort((a, b) =>
+				a.name.localeCompare(b.name),
+			),
+		}));
+	}, [hierarchyEnabled, categories, draft.transactionType, isEditMode]);
 
 	const onSubmit = async () => {
 		if (!canCreate) {
@@ -1114,7 +1157,57 @@ export default function TransactionNewScreen() {
 							testID="transaction-category-sheet"
 							premium={featureFlags.simplePremiumExperience}
 						>
-							{compactCategoryOptions.map((name) => {
+							{compactCategoryGroups
+								? compactCategoryGroups.map(({ parent, children }) => (
+										<View
+											key={`group-${parent.name}`}
+											testID={`transaction-category-group-${parent.name}`}
+											style={styles.sheetGroup}
+										>
+											<Text style={styles.sheetGroupLabel}>{parent.name}</Text>
+											{[parent, ...children].map((option) => {
+												const name = option.name;
+												const selected = Boolean(
+													draft.category &&
+														areCategoryNamesEquivalent(name, draft.category),
+												);
+												const isChild = Boolean(option.parentId);
+												const label = !isChild
+													? isEn
+														? `All ${name}`
+														: `Semua ${name}`
+													: name;
+												return (
+													<Pressable
+														key={`${parent.name}-${name}`}
+														testID={`transaction-category-option-${name}`}
+														accessibilityRole="button"
+														accessibilityLabel={tx.pickCategory(label)}
+														accessibilityState={{ selected }}
+														onPress={() => {
+															handleDraftChange({ category: name });
+															closeCompactPicker();
+														}}
+														style={[
+															styles.sheetOption,
+															isChild && styles.sheetOptionChild,
+															selected && styles.sheetOptionSelected,
+														]}
+													>
+														<Text
+															style={[
+																styles.sheetOptionText,
+																selected && styles.sheetOptionTextSelected,
+															]}
+														>
+															{label}
+														</Text>
+													</Pressable>
+												);
+											})}
+										</View>
+									))
+								: compactCategoryOptions.map((name) => {
 								const selected = Boolean(
 									draft.category &&
 										areCategoryNamesEquivalent(name, draft.category),
@@ -1487,6 +1580,22 @@ function createStyles(theme: ReturnType<typeof useTheme>["theme"], polish = fals
 		sheetOptionSelected: {
 			backgroundColor: fe.blueDeep,
 			borderColor: fe.blueDeep,
+		},
+		sheetOptionChild: {
+			// Sub menjorok sedikit supaya hierarki terbaca tanpa garis tambahan.
+			marginLeft: 12,
+		},
+		sheetGroup: {
+			gap: 8,
+		},
+		sheetGroupLabel: {
+			fontSize: 11,
+			fontWeight: "800",
+			letterSpacing: 0.6,
+			textTransform: "uppercase",
+			color: fe.textMuted,
+			marginTop: 6,
+			marginLeft: 2,
 		},
 		sheetOptionText: {
 			color: fe.ink,

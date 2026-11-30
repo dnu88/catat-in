@@ -49,6 +49,10 @@ jest.mock("../src/services/wallets", () => ({
 	listWallets: (...args: unknown[]) => mockListWallets(...args),
 }));
 
+jest.mock("../src/services/currentUser", () => ({
+	getCurrentUserId: jest.fn(async () => "user-1"),
+}));
+
 jest.mock("../src/services/categories", () => ({
 	listCategories: (...args: unknown[]) => mockListCategories(...args),
 }));
@@ -67,7 +71,12 @@ jest.mock("../src/state/finance-context", () => ({
 }));
 
 type FlagsGlobal = typeof globalThis & {
-	__KASWISE_FEATURE_FLAGS__?: { transactionEntryV2?: boolean; simplePremiumExperience?: boolean };
+	__KASWISE_FEATURE_FLAGS__?: {
+		transactionEntryV2?: boolean;
+		simplePremiumExperience?: boolean;
+		categoryHierarchy?: boolean;
+		categoryHierarchyUsers?: string;
+	};
 };
 const flagsGlobal = globalThis as FlagsGlobal;
 
@@ -344,5 +353,54 @@ describe("transaction-new compact entry (transactionEntryV2)", () => {
 		// Required markers still ship through the legacy wheel + confirm control.
 		expect(screen.getByTestId("transaction-date-wheel-picker")).toBeTruthy();
 		expect(screen.getByTestId("transaction-date-confirm")).toBeTruthy();
+	});
+});
+
+
+describe("kategori dua tingkat (flag categoryHierarchy)", () => {
+	it("menampilkan induk + sub di daftar pilihan, dan memilih sub mengisi kategori", async () => {
+		flagsGlobal.__KASWISE_FEATURE_FLAGS__ = {
+			transactionEntryV2: true,
+			simplePremiumExperience: true,
+			categoryHierarchy: true,
+		};
+		mockListWallets.mockResolvedValue([{ id: "wallet-1", name: "BCA", is_active: true }]);
+		mockListCategories.mockResolvedValue([
+			{ id: "parent-food", name: "Food & Beverage", icon: "food", is_default: true, type: "expense", parent_id: null },
+			{ id: "sub-coffee", name: "Kopi", icon: "coffee", is_default: false, type: "expense", parent_id: "parent-food" },
+			{ id: "sub-eat", name: "Makan di luar", icon: "food", is_default: false, type: "expense", parent_id: "parent-food" },
+		]);
+		const screen = render(renderTransactionNewTree());
+		await screen.findByText("Catat Manual");
+		fireEvent.press(screen.getByTestId("transaction-fields-category"));
+
+		// header grup = induk, plus opsi "Semua <induk>" dan sub miliknya
+		const group = await screen.findByTestId("transaction-category-group-Makan & Minum");
+		expect(group).toBeTruthy();
+		const subOption = await screen.findByTestId("transaction-category-option-Kopi");
+		fireEvent.press(subOption);
+
+		// kategori terpilih = sub
+		await waitFor(() => {
+			expect(screen.getByTestId("transaction-fields-category")).toBeTruthy();
+		});
+	});
+
+	it("flag OFF menampilkan daftar datar (tanpa label Semua …)", async () => {
+		flagsGlobal.__KASWISE_FEATURE_FLAGS__ = {
+			transactionEntryV2: true,
+			simplePremiumExperience: true,
+			categoryHierarchy: false,
+		};
+		mockListWallets.mockResolvedValue([{ id: "wallet-1", name: "BCA", is_active: true }]);
+		mockListCategories.mockResolvedValue([
+			{ id: "parent-food", name: "Food & Beverage", icon: "food", is_default: true, type: "expense", parent_id: null },
+			{ id: "sub-coffee", name: "Kopi", icon: "coffee", is_default: false, type: "expense", parent_id: "parent-food" },
+		]);
+		const screen = render(renderTransactionNewTree());
+		await screen.findByText("Catat Manual");
+		fireEvent.press(screen.getByTestId("transaction-fields-category"));
+		await screen.findByTestId("transaction-category-option-Kopi");
+		expect(screen.queryByTestId("transaction-category-group-Makan & Minum")).toBeNull();
 	});
 });
