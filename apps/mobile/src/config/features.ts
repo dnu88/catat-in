@@ -143,6 +143,9 @@ export const featureFlags = {
 	},
 	/** Allowlist per user wins; tanpa allowlist ikut flag global. */
 	isCategoryHierarchyUser(userId: string | null | undefined): boolean {
+		// Runtime override (QA/preview) menang, supaya UI dua tingkat bisa diuji
+		// pada build yang allowlist-nya hanya berisi user lain.
+		if (featureOverrides()?.categoryHierarchy === true) return true;
 		const users = this.categoryHierarchyUsers;
 		if (users.length > 0) {
 			const id = String(userId ?? "").trim().toLowerCase();
