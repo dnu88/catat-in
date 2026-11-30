@@ -13,6 +13,8 @@ type FeatureOverride = {
 	simplePremiumExperience?: boolean;
 	categoryAiDiscipline?: boolean;
 	categoryAiDisciplineUsers?: string;
+	categoryHierarchy?: boolean;
+	categoryHierarchyUsers?: string;
 };
 
 function featureOverrides() {
@@ -119,6 +121,38 @@ export const featureFlags = {
 	 * (flag global tidak perlu ON); tanpa allowlist, ikut flag global.
 	 * Override global (test) tetap menang supaya tes lama tidak berubah.
 	 */
+	/**
+	 * Gates the two-level category hierarchy (fixed Kaswise parents + user
+	 * sub-categories). OFF = today's flat categories everywhere.
+	 */
+	get categoryHierarchy() {
+		return (
+			featureOverrides()?.categoryHierarchy ??
+			flagEnabled(processEnv?.EXPO_PUBLIC_FEATURE_CATEGORY_HIERARCHY)
+		);
+	},
+	get categoryHierarchyUsers(): string[] {
+		const raw =
+			featureOverrides()?.categoryHierarchyUsers ??
+			processEnv?.EXPO_PUBLIC_FEATURE_CATEGORY_HIERARCHY_USERS ??
+			"";
+		return String(raw)
+			.split(",")
+			.map((value) => value.trim().toLowerCase())
+			.filter(Boolean);
+	},
+	/** Allowlist per user wins; tanpa allowlist ikut flag global. */
+	isCategoryHierarchyUser(userId: string | null | undefined): boolean {
+		const users = this.categoryHierarchyUsers;
+		if (users.length > 0) {
+			const id = String(userId ?? "").trim().toLowerCase();
+			return Boolean(id && users.some((entry) => id === entry || id.startsWith(entry)));
+		}
+		return this.categoryHierarchy;
+	},
+	hasCategoryHierarchyUsers(): boolean {
+		return this.categoryHierarchyUsers.length > 0;
+	},
 	isCategoryAiDisciplineUser(userId: string | null | undefined): boolean {
 		const override = featureOverrides()?.categoryAiDiscipline;
 		const users = this.categoryAiDisciplineUsers;
