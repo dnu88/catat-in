@@ -9,6 +9,8 @@ const baseURL = resolveGoLiveBaseUrl();
 export default defineConfig({
   testDir: './tests/golive/specs',
   globalSetup: './tests/golive/global.setup.ts',
+  // Cleanup wajib: tanpa ini akun fixture menumpuk di auth produksi.
+  globalTeardown: './tests/golive/global.teardown.ts',
   timeout: 120_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,
