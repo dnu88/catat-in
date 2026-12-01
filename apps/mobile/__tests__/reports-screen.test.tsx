@@ -149,17 +149,19 @@ jest.mock("../src/lib/supabase", () => {
 	};
 });
 
+let mockCategories: Array<Record<string, unknown>> = [
+	{
+		id: "cat-makan",
+		name: "makan",
+		icon: "food",
+		color: "#4A80F0",
+		type: "expense",
+		visual_locked_by_user: true,
+	},
+];
+
 jest.mock("../src/services/categories", () => ({
-	listCategories: jest.fn(async () => [
-		{
-			id: "cat-makan",
-			name: "makan",
-			icon: "food",
-			color: "#4A80F0",
-			type: "expense",
-			visual_locked_by_user: true,
-		},
-	]),
+	listCategories: jest.fn(async () => mockCategories),
 }));
 
 jest.mock("../src/components/ui", () => ({
@@ -295,6 +297,18 @@ describe("ReportsScreen visual parity", () => {
 	beforeEach(() => {
 		mockActiveContext = { type: "personal" };
 		mockTransactions = defaultMockTransactions;
+		mockCategories = [
+			{
+				id: "cat-makan",
+				name: "makan",
+				icon: "food",
+				color: "#4A80F0",
+				type: "expense",
+				visual_locked_by_user: true,
+			},
+		];
+		delete (globalThis as { __KASWISE_FEATURE_FLAGS__?: unknown })
+			.__KASWISE_FEATURE_FLAGS__;
 		jest.clearAllMocks();
 	});
 	it("premium uses the chosen period in its header without a redundant active-period card and retains saved-rule access", async () => {
@@ -597,6 +611,129 @@ describe("ReportsScreen visual parity", () => {
 		expect(screen.getByText("Tisu & sabun")).toBeTruthy();
 		expect(screen.getByText("Skincare")).toBeTruthy();
 	});
+
+	it("flag categoryHierarchy ON: sub diagregasi ke induk dan modal menampilkan rincian sub + Umum", async () => {
+		(globalThis as { __KASWISE_FEATURE_FLAGS__?: unknown }).__KASWISE_FEATURE_FLAGS__ =
+			{ categoryHierarchy: true };
+		mockCategories = [
+			{
+				id: "parent-food",
+				name: "Makan & Minum",
+				parent_id: null,
+				icon: "food",
+				type: "expense",
+				visual_locked_by_user: true,
+			},
+			{
+				id: "sub-kopi",
+				name: "Kopi",
+				parent_id: "parent-food",
+				icon: "food",
+				type: "expense",
+				visual_locked_by_user: true,
+			},
+		];
+		mockTransactions = [
+			{
+				amount: 300000,
+				transaction_type: "expense",
+				category: "Kopi",
+				date: "2026-07-10",
+				description: "Latte",
+				merchant: "Kopi Kenangan",
+			},
+			{
+				amount: 200000,
+				transaction_type: "expense",
+				category: "Makan & Minum",
+				date: "2026-07-11",
+				description: "Nasi padang",
+				merchant: "RM Sederhana",
+			},
+		];
+
+		renderReports();
+		fireEvent.press(screen.getByText("Kategori"));
+
+		const rootRow = await screen.findByTestId("reports-category-row-food_beverage");
+		await waitFor(() => expect(rootRow).toHaveTextContent(/Rp 500\.000/));
+		expect(rootRow).toHaveTextContent(/Makan & Minum/);
+		expect(screen.queryByTestId("reports-category-row-kopi")).toBeNull();
+
+		fireEvent.press(rootRow);
+		await screen.findByTestId("reports-category-detail-modal");
+		expect(screen.getByTestId("reports-category-sub-breakdown")).toBeTruthy();
+		expect(screen.getByTestId("reports-category-sub-row-sub-kopi")).toHaveTextContent(
+			/^KopiRp 300\.00060%$/,
+		);
+		expect(
+			screen.getByTestId("reports-category-sub-amount-sub-kopi"),
+		).toHaveTextContent(/Rp 300\.000/);
+		expect(
+			screen.getByTestId("reports-category-sub-percent-sub-kopi"),
+		).toHaveTextContent(/^60%$/);
+		expect(screen.getByTestId("reports-category-sub-row-general")).toHaveTextContent(/Umum \(tanpa sub\)/);
+		expect(
+			screen.getByTestId("reports-category-sub-amount-general"),
+		).toHaveTextContent(/Rp 200\.000/);
+		expect(
+			screen.getByTestId("reports-category-sub-percent-general"),
+		).toHaveTextContent(/^40%$/);
+		expect(screen.getByTestId("reports-category-sub-general-list")).toHaveTextContent(/Nasi padang/);
+	});
+
+	it("flag categoryHierarchy OFF: sub tetap kategori terpisah dan modal tanpa rincian sub", async () => {
+		mockCategories = [
+			{
+				id: "parent-food",
+				name: "Makan & Minum",
+				parent_id: null,
+				icon: "food",
+				type: "expense",
+				visual_locked_by_user: true,
+			},
+			{
+				id: "sub-kopi",
+				name: "Kopi",
+				parent_id: "parent-food",
+				icon: "food",
+				type: "expense",
+				visual_locked_by_user: true,
+			},
+		];
+		mockTransactions = [
+			{
+				amount: 300000,
+				transaction_type: "expense",
+				category: "Kopi",
+				date: "2026-07-10",
+				description: "Latte",
+				merchant: "Kopi Kenangan",
+			},
+			{
+				amount: 200000,
+				transaction_type: "expense",
+				category: "Makan & Minum",
+				date: "2026-07-11",
+				description: "Nasi padang",
+				merchant: "RM Sederhana",
+			},
+		];
+
+		renderReports();
+		fireEvent.press(screen.getByText("Kategori"));
+
+		const parentRow = await screen.findByTestId("reports-category-row-food_beverage");
+		expect(parentRow).toHaveTextContent(/Rp 200\.000/);
+		const subRow = await screen.findByTestId("reports-category-row-kopi");
+		expect(subRow).toHaveTextContent(/Rp 300\.000/);
+
+		fireEvent.press(subRow);
+		await screen.findByTestId("reports-category-detail-modal");
+		expect(screen.queryByTestId("reports-category-sub-breakdown")).toBeNull();
+		expect(screen.queryByTestId("reports-category-sub-general-list")).toBeNull();
+	});
+
 
 	it("renders solid editorial pie segments in the reference blue family", async () => {
 		const screen = renderReports();

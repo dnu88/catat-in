@@ -99,7 +99,13 @@ import {
 import { applyFinanceContextFilter } from "../../src/services/finance-context-query";
 import { listCategories, type Category } from "../../src/services/categories";
 import { markFirstUseReportsVisited } from "../../src/services/first-use-guide";
-import { getCategoryCanonicalId, getLocalizedCategoryName } from "../../src/services/category-taxonomy";
+import {
+	areCategoryNamesEquivalent,
+	getCategoryCanonicalId,
+	getLocalizedCategoryName,
+	normalizeCategoryName,
+} from "../../src/services/category-taxonomy";
+import { resolveCategoryRootId } from "../../src/services/category-hierarchy";
 import {
 	reportCategoryPalette,
 	reportCategoryRoleColors,
@@ -180,6 +186,10 @@ type ReportTransaction = {
 	amount: number;
 	transaction_type: "income" | "expense" | "transfer";
 	category: string | null;
+	/** Id kategori (bisa induk atau sub) bila kolom tersedia. */
+	categoryId?: string | null;
+	/** Induk efektif yang diisi trigger Supabase. */
+	categoryParentId?: string | null;
 	date: string | null;
 	description?: string | null;
 	merchant?: string | null;
@@ -193,6 +203,8 @@ type ReportTransactionRow = {
 	type?: "income" | "expense" | "transfer" | null;
 	category?: string | null;
 	kategori?: string | null;
+	category_id?: string | null;
+	category_parent_id?: string | null;
 	date?: string | null;
 	tanggal?: string | null;
 	created_at?: string | null;
@@ -218,6 +230,8 @@ function normalizeReportTransaction(
 		amount: Number(row.amount ?? row.nominal ?? 0),
 		transaction_type: reportTransactionType(transactionType, premium),
 		category: row.category ?? row.kategori ?? null,
+		categoryId: row.category_id ?? null,
+		categoryParentId: row.category_parent_id ?? null,
 		date,
 		description: description ?? null,
 		merchant: row.merchant ?? null,
@@ -233,6 +247,143 @@ function filterReportTransactionsByDateRange(
 	return transactions.filter((transaction) => {
 		const value = toReportDateKey(transaction.date);
 		return Boolean(value && value >= startDateString && value <= endDateString);
+	});
+}
+
+type ReportCategoryRoot = {
+	rootKey: string;
+	rootName: string;
+	subKey: string | null;
+	subName: string | null;
+};
+
+/**
+ * Kategori dua tingkat: sebuah transaksi boleh menunjuk induk atau sub, tapi
+ * laporan selalu diagregasi ke INDUK. Fungsi ini hanya dipakai saat flag
+ * `categoryHierarchy` ON untuk user; saat OFF jalur lama tidak tersentuh.
+ *
+ * Sumber identitas berurutan: `category_parent_id` (diisi trigger) → kategori
+ * yang cocok dengan `category_id` → nama kategori via taksonomi.
+ */
+function findReportCategory(
+	transaction: ReportTransaction,
+	categoryList: Category[],
+): Category | null {
+	const categoryId = transaction.categoryId ?? null;
+	if (categoryId) {
+		const byId = categoryList.find((category) => category.id === categoryId);
+		if (byId) return byId;
+	}
+	const name = (transaction.category || "").toString().trim();
+	if (!name) return null;
+	const normalized = normalizeCategoryName(name);
+	const exact = categoryList.find(
+		(category) => normalizeCategoryName(category.name) === normalized,
+	);
+	if (exact) return exact;
+	const equivalent = categoryList.find((category) =>
+		areCategoryNamesEquivalent(category.name, name),
+	);
+	if (equivalent) return equivalent;
+	const parentId = transaction.categoryParentId ?? null;
+	if (parentId) {
+		const byParentId = categoryList.find((category) => category.id === parentId);
+		if (byParentId) return byParentId;
+	}
+	return null;
+}
+
+function resolveReportCategoryRoot(
+	transaction: ReportTransaction,
+	categoryList: Category[],
+): ReportCategoryRoot {
+	const sourceName = (transaction.category || "").toString().trim() || "other";
+	const matched = findReportCategory(transaction, categoryList);
+
+	// Trigger mengisi induk efektif; itu otoritas tertinggi.
+	const explicitParentId = transaction.categoryParentId ?? null;
+	if (explicitParentId) {
+		const parentRow = categoryList.find(
+			(category) => category.id === explicitParentId,
+		);
+		if (parentRow) {
+			const isSub = Boolean(matched && matched.id !== parentRow.id && matched.parent_id);
+			return {
+				rootKey: getCategoryCanonicalId(parentRow.name) || parentRow.id,
+				rootName: parentRow.name,
+				subKey: isSub ? matched!.id : null,
+				subName: isSub ? matched!.name : null,
+			};
+		}
+	}
+
+	if (matched) {
+		const rootId = resolveCategoryRootId(matched.id, categoryList);
+		const rootRow = rootId
+			? categoryList.find((category) => category.id === rootId)
+			: null;
+		if (rootRow) {
+			const isSub = Boolean(matched.parent_id);
+			return {
+				rootKey: getCategoryCanonicalId(rootRow.name) || rootRow.id,
+				rootName: rootRow.name,
+				subKey: isSub ? matched.id : null,
+				subName: isSub ? matched.name : null,
+			};
+		}
+	}
+
+	return {
+		rootKey: getCategoryCanonicalId(sourceName) || "other_expenses",
+		rootName: sourceName,
+		subKey: null,
+		subName: null,
+	};
+}
+
+type ReportSubCategoryBreakdown = {
+	key: string;
+	name: string;
+	amount: number;
+	percent: number;
+	count: number;
+	isGeneral: boolean;
+};
+
+/**
+ * Rincian per sub di dalam satu induk. Transaksi yang langsung menunjuk induk
+ * (tanpa sub) masuk kelompok "Umum" yang selalu diletakkan paling bawah.
+ */
+function buildReportSubBreakdown(
+	transactions: ReportTransaction[],
+	categoryList: Category[],
+	parentTotal: number,
+): ReportSubCategoryBreakdown[] {
+	const grouped = new Map<string, ReportSubCategoryBreakdown>();
+	for (const transaction of transactions) {
+		const resolved = resolveReportCategoryRoot(transaction, categoryList);
+		const isGeneral = !resolved.subKey;
+		const key = isGeneral ? "general" : resolved.subKey!;
+		const current = grouped.get(key);
+		grouped.set(key, {
+			key,
+			name: isGeneral ? "" : resolved.subName ?? resolved.rootName,
+			amount: (current?.amount ?? 0) + (transaction.amount || 0),
+			percent: 0,
+			count: (current?.count ?? 0) + 1,
+			isGeneral,
+		});
+	}
+	const breakdown = Array.from(grouped.values()).map((entry) => ({
+		...entry,
+		percent:
+			parentTotal > 0
+				? Math.min(100, Math.round((entry.amount / parentTotal) * 100))
+				: 0,
+	}));
+	return breakdown.sort((left, right) => {
+		if (left.isGeneral !== right.isGeneral) return left.isGeneral ? 1 : -1;
+		return right.amount - left.amount;
 	});
 }
 
@@ -350,6 +501,8 @@ export default function ReportsScreen() {
 		ReportTransaction[]
 	>([]);
 	const [categoryOptions, setCategoryOptions] = useState<Category[]>([]);
+	// Flag dua tingkat untuk user yang login; selalu false sampai user diketahui.
+	const [categoryHierarchyForUser, setCategoryHierarchyForUser] = useState(false);
 	const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(
 		null,
 	);
@@ -486,6 +639,10 @@ export default function ReportsScreen() {
 				deleteRuleConfirmAction: "Delete rule",
 				detailTitle: "Transactions",
 				noCategoryTransactions: "No transactions in this category.",
+				subBreakdownTitle: "Sub-category breakdown",
+				subBreakdownGeneral: "General (no sub)",
+				subBreakdownA11y: (name: string, percent: number) =>
+					`${name} ${percent}% of this category`,
 				otherCategoryInsight: (percent: number) =>
 					`Other expenses are ${percent}% of spending. Review these transactions so reports stay accurate.`,
 				shareTitle: "Financial Report",
@@ -575,6 +732,10 @@ export default function ReportsScreen() {
 				deleteRuleConfirmAction: "Hapus aturan",
 				detailTitle: "Transaksi",
 				noCategoryTransactions: "Belum ada transaksi di kategori ini.",
+				subBreakdownTitle: "Rincian sub-kategori",
+				subBreakdownGeneral: "Umum (tanpa sub)",
+				subBreakdownA11y: (name: string, percent: number) =>
+					`${name} ${percent}% dari kategori ini`,
 				otherCategoryInsight: (percent: number) =>
 					`Lainnya mencapai ${percent}% pengeluaran. Rapikan kategori agar laporan lebih akurat.`,
 				shareTitle: "Laporan Keuangan",
@@ -912,12 +1073,32 @@ export default function ReportsScreen() {
 	const selectedCategoryTransactions = selectedCategoryId
 		? reportTransactions
 				.filter((transaction) => transaction.transaction_type === "expense")
-				.filter(
-					(transaction) =>
-						(getCategoryCanonicalId(transaction.category || "other") || "other_expenses") ===
-						selectedCategoryId,
+				.filter((transaction) =>
+					categoryHierarchyForUser
+						? resolveReportCategoryRoot(transaction, categoryOptions).rootKey ===
+							selectedCategoryId
+						: (getCategoryCanonicalId(transaction.category || "other") || "other_expenses") ===
+							selectedCategoryId,
 				)
 				.sort((a, b) => (b.date || "").localeCompare(a.date || ""))
+		: [];
+
+	// Rincian sub hanya untuk flag ON; OFF tidak merender apa pun.
+	const selectedCategorySubBreakdown =
+		categoryHierarchyForUser && selectedCategory
+			? buildReportSubBreakdown(
+					selectedCategoryTransactions,
+					categoryOptions,
+					selectedCategory.value,
+				)
+			: [];
+
+	// Transaksi yang langsung menunjuk induk (tanpa sub) — daftar "Umum".
+	const selectedCategoryGeneralTransactions = categoryHierarchyForUser
+		? selectedCategoryTransactions.filter(
+				(transaction) =>
+					!resolveReportCategoryRoot(transaction, categoryOptions).subKey,
+			)
 		: [];
 
 	const defaultRuleName = `${isEn ? "Cycle" : "Siklus"} ${customStartDay}–${customEndDay}`;
@@ -1113,6 +1294,10 @@ export default function ReportsScreen() {
 					return;
 				}
 
+				// Rollout dua tingkat per user; OFF = jalur lama di bawah.
+				const hierarchyEnabled = featureFlags.isCategoryHierarchyUser(user.id);
+				setCategoryHierarchyForUser(hierarchyEnabled);
+
 				let startDate: Date;
 				let endDate: Date;
 				let startDateString: string;
@@ -1201,11 +1386,18 @@ export default function ReportsScreen() {
 					const grouped = new Map<string, { amount: number; sourceName: string }>();
 					for (const t of expenseTx) {
 						const sourceName = (t.category || "other").toString().trim() || "other";
-						const key = getCategoryCanonicalId(sourceName) || "other_expenses";
+						// ON: agregasi per INDUK; sub menempel ke induknya.
+						const resolved = hierarchyEnabled
+							? resolveReportCategoryRoot(t, loadedCategories)
+							: null;
+						const key =
+							resolved?.rootKey ??
+							(getCategoryCanonicalId(sourceName) || "other_expenses");
+						const displayName = resolved?.rootName ?? sourceName;
 						const current = grouped.get(key);
 						grouped.set(key, {
 							amount: (current?.amount || 0) + (t.amount || 0),
-							sourceName: current?.sourceName ?? sourceName,
+							sourceName: current?.sourceName ?? displayName,
 						});
 					}
 					const generated = Array.from(grouped.entries())
@@ -2447,6 +2639,102 @@ export default function ReportsScreen() {
 							{selectedCategory?.percent}%
 						</Text>
 
+						{selectedCategorySubBreakdown.length > 0 ? (
+							<View
+								testID="reports-category-sub-breakdown"
+								style={styles.subBreakdownCard}
+							>
+								<Text style={styles.subBreakdownTitle}>
+									{tx.subBreakdownTitle}
+								</Text>
+								{selectedCategorySubBreakdown.map((entry) => {
+									const label = entry.isGeneral
+										? tx.subBreakdownGeneral
+										: getLocalizedCategoryName(
+												entry.name,
+												isEn ? "en" : "id",
+											);
+									const testKey = entry.isGeneral ? "general" : entry.key;
+									return (
+										<View
+											key={`sub-${entry.key}`}
+											testID={`reports-category-sub-row-${testKey}`}
+											accessibilityLabel={tx.subBreakdownA11y(
+												label,
+												entry.percent,
+											)}
+											style={styles.subBreakdownRow}
+										>
+											<View style={styles.subBreakdownHeader}>
+												<Text
+													style={styles.subBreakdownName}
+													numberOfLines={1}
+												>
+													{label}
+												</Text>
+												<Text
+													testID={`reports-category-sub-amount-${testKey}`}
+													style={styles.subBreakdownAmount}
+												>
+													Rp{" "}
+													{Number(entry.amount || 0).toLocaleString("id-ID")}
+												</Text>
+											</View>
+											<View style={styles.subBreakdownBarTrack}>
+												<View
+													testID={`reports-category-sub-bar-${testKey}`}
+													style={[
+														styles.subBreakdownBarFill,
+														{ width: `${entry.percent}%` },
+													]}
+												/>
+												<Text
+													testID={`reports-category-sub-percent-${testKey}`}
+													style={styles.subBreakdownPercent}
+												>
+													{entry.percent}%
+												</Text>
+											</View>
+										</View>
+									);
+								})}
+								{selectedCategoryGeneralTransactions.length > 0 ? (
+									<View
+										testID="reports-category-sub-general-list"
+										style={styles.subBreakdownGeneralList}
+									>
+										{selectedCategoryGeneralTransactions.map(
+											(transaction, index) => (
+												<View
+													key={`general-${transaction.date}-${transaction.amount}-${index}`}
+													style={styles.subBreakdownTxRow}
+												>
+													<View style={styles.detailTxInfo}>
+														<Text style={styles.subBreakdownTxTitle}>
+															{transaction.description ||
+																transaction.merchant ||
+																transaction.note ||
+																selectedCategory?.label ||
+																"-"}
+														</Text>
+														<Text style={styles.detailTxMeta}>
+															{transaction.date || "-"}
+														</Text>
+													</View>
+													<Text style={styles.detailTxAmount}>
+														Rp{" "}
+														{Number(
+															transaction.amount || 0,
+														).toLocaleString("id-ID")}
+													</Text>
+												</View>
+											),
+										)}
+									</View>
+								) : null}
+							</View>
+						) : null}
+
 						<ScrollView
 							style={styles.detailTxScroll}
 							contentContainerStyle={styles.detailTxScrollContent}
@@ -3573,6 +3861,76 @@ function createStyles(theme: ReturnType<typeof useTheme>["theme"], polish = fals
 			color: fe.financialExpense,
 			fontSize: 13,
 			fontWeight: polish ? "600" : "800",
+		},
+		subBreakdownCard: {
+			borderWidth: 1,
+			borderColor: fe.line,
+			borderRadius: 16,
+			paddingHorizontal: 12,
+			paddingVertical: 10,
+			marginBottom: 12,
+			gap: 10,
+		},
+		subBreakdownTitle: {
+			color: fe.ink,
+			fontSize: 12,
+			fontWeight: "800",
+			letterSpacing: 0.2,
+		},
+		subBreakdownRow: { gap: 6 },
+		subBreakdownHeader: {
+			flexDirection: "row",
+			justifyContent: "space-between",
+			alignItems: "center",
+			gap: 10,
+		},
+		subBreakdownName: {
+			flex: 1,
+			color: fe.ink,
+			fontSize: 12,
+			fontWeight: "600",
+		},
+		subBreakdownAmount: {
+			color: fe.ink,
+			fontSize: 12,
+			fontWeight: "800",
+		},
+		subBreakdownBarTrack: {
+			flexDirection: "row",
+			alignItems: "center",
+			gap: 8,
+		},
+		subBreakdownBarFill: {
+			height: 6,
+			minWidth: 4,
+			borderRadius: 3,
+			backgroundColor: fe.ink,
+			opacity: 0.82,
+		},
+		subBreakdownPercent: {
+			color: fe.muted,
+			fontSize: 11,
+			fontWeight: "700",
+			minWidth: 34,
+			textAlign: "right",
+		},
+		subBreakdownGeneralList: {
+			borderTopWidth: 1,
+			borderTopColor: fe.line,
+			paddingTop: 4,
+			marginLeft: 10,
+		},
+		subBreakdownTxRow: {
+			flexDirection: "row",
+			justifyContent: "space-between",
+			alignItems: "center",
+			gap: 10,
+			paddingVertical: 6,
+		},
+		subBreakdownTxTitle: {
+			color: fe.ink,
+			fontSize: 12,
+			fontWeight: "600",
 		},
 	});
 }
