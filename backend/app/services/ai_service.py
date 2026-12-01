@@ -19,6 +19,10 @@ import anthropic
 import httpx
 
 from app.core.config import settings
+from app.services.category_hierarchy import (
+    build_category_tree,
+    has_category_hierarchy,
+)
 from app.services.glm_receipt import extract_glm_receipt
 
 logger = logging.getLogger(__name__)
@@ -130,29 +134,71 @@ def _match_user_category_name(
     return None
 
 
+def _build_category_tree_lines(categories: list[dict] | None) -> list[str]:
+    """Baris pohon kategori untuk prompt: induk, lalu sub menjorok.
+
+    Maksimal `MAX_SUBCATEGORIES_PER_PARENT` sub per induk; sisanya diringkas
+    menjadi satu baris keterangan agar prompt tetap ringkas.
+    """
+    lines: list[str] = []
+    for node in build_category_tree(categories):
+        label = f"- {node['name']}"
+        if node.get("type"):
+            label += f" (type: {node['type']})"
+        if node.get("parent_label"):
+            label += f" (sub dari: {node['parent_label']})"
+        lines.append(label)
+        for sub in node["subcategories"]:
+            sub_label = f"  - {sub['name']}"
+            if sub.get("type"):
+                sub_label += f" (type: {sub['type']})"
+            lines.append(sub_label)
+        if node.get("truncated"):
+            lines.append(
+                f"  - ... {node['truncated']} sub-kategori lain tidak ditampilkan"
+            )
+    return lines
+
+
 def _build_category_block(lines_intro: str, categories: list[dict] | None) -> str | None:
-    """Blok daftar kategori user untuk prompt; None bila daftar kosong."""
+    """Blok daftar kategori user untuk prompt; None bila daftar kosong.
+
+    Payload lama (tanpa `parent_id`/`parent_name`) dirender datar persis seperti
+    sebelumnya. Payload berhierarki dirender sebagai pohon induk + sub dan
+    diberi aturan pemilihan tambahan.
+    """
     user_index = _build_user_category_index(categories)
     if not user_index:
         return None
 
+    hierarchical = has_category_hierarchy(categories)
+    tree_lines = _build_category_tree_lines(categories) if hierarchical else []
+    hierarchical = hierarchical and bool(tree_lines)
+
     lines: list[str] = [lines_intro]
-    seen: set[str] = set()
-    for item in categories or []:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        if not isinstance(name, str) or not name.strip():
-            continue
-        normalized = _normalize_category_name(name)
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        tx_type = item.get("type")
-        if isinstance(tx_type, str) and tx_type.strip():
-            lines.append(f"- {name.strip()} (type: {tx_type.strip()})")
-        else:
-            lines.append(f"- {name.strip()}")
+    if hierarchical:
+        lines.append(
+            "Kategori disusun dua tingkat: kategori induk, lalu sub-kategori "
+            "(baris menjorok di bawah induknya)."
+        )
+        lines.extend(tree_lines)
+    else:
+        seen: set[str] = set()
+        for item in categories or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            normalized = _normalize_category_name(name)
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            tx_type = item.get("type")
+            if isinstance(tx_type, str) and tx_type.strip():
+                lines.append(f"- {name.strip()} (type: {tx_type.strip()})")
+            else:
+                lines.append(f"- {name.strip()}")
 
     lines.extend(
         [
@@ -160,9 +206,21 @@ def _build_category_block(lines_intro: str, categories: list[dict] | None) -> st
             "ATURAN KATEGORI:",
             '- Pilih "category" HANYA dari daftar kategori pengguna di atas. '
             "JANGAN PERNAH membuat atau menebak kategori baru di luar daftar.",
-            "- Pencocokan fleksibel Indonesia/Inggris diperbolehkan selama "
-            "maknanya sama dengan salah satu kategori di daftar.",
         ]
+    )
+    if hierarchical:
+        lines.extend(
+            [
+                "- Pilih sub-kategori YANG PALING SPESIFIK bila transaksi jelas "
+                "cocok dengannya; bila hanya cocok secara umum, pilih kategori "
+                "induknya. JANGAN memilih sub-kategori dari induk yang berbeda.",
+                "- Jangan mengarang sub-kategori baru atau menggabungkan nama induk "
+                "dan sub menjadi satu nama.",
+            ]
+        )
+    lines.append(
+        "- Pencocokan fleksibel Indonesia/Inggris diperbolehkan selama "
+        "maknanya sama dengan salah satu kategori di daftar."
     )
     alias_lines = [
         f"- {model_answer} → {display_name}"
@@ -172,9 +230,16 @@ def _build_category_block(lines_intro: str, categories: list[dict] | None) -> st
     if alias_lines:
         lines.append("- Pemetaan manual yang wajib dipatuhi:")
         lines.extend(alias_lines)
-    lines.append(
-        '- Bila tidak ada kategori di daftar yang cocok, set "category": "other".'
-    )
+    if hierarchical:
+        lines.append(
+            "- Bila tidak ada kategori atau sub-kategori yang cocok, set "
+            '"category": "other" (Lainnya) dan isi "category_suggestion" dengan '
+            "usulan nama kategori baru."
+        )
+    else:
+        lines.append(
+            '- Bila tidak ada kategori di daftar yang cocok, set "category": "other".'
+        )
     return "\n".join(lines)
 
 
