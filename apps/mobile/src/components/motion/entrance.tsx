@@ -61,7 +61,7 @@ export function getPageEntranceTimingConfig() {
 	};
 }
 
-function useReducedMotionPreference() {
+export function useReducedMotionPreference() {
 	const [reduceMotion, setReduceMotion] = useState<boolean | null>(null);
 
 	useEffect(() => {

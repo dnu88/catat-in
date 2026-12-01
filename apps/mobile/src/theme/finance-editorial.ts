@@ -5,6 +5,7 @@ export const financeEditorial = {
   blue: '#0C4E91',
   blueBright: '#178BD0',
   blueGlow: '#42B7EB',
+  receiptScanPanel: '#F2F6FA',
   paper: '#F7F7F4',
   white: '#FFFFFF',
   ink: '#090D18',
