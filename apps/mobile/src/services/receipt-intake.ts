@@ -67,14 +67,18 @@ function wait(ms: number) {
 
 export async function getReceiptAuthSession(
 	supabase: SupabaseClient,
+	isCurrent?: () => boolean,
 ): Promise<Session | null> {
 	const initial = await supabase.auth.getSession();
+	if (isCurrent?.() === false) return null;
 	if (initial.data.session?.access_token) return initial.data.session;
 
 	const refreshed = await supabase.auth.refreshSession().catch(() => null);
+	if (isCurrent?.() === false) return null;
 	if (refreshed?.data.session?.access_token) return refreshed.data.session;
 
 	await wait(350);
+	if (isCurrent?.() === false) return null;
 	const retried = await supabase.auth.getSession();
 	return retried.data.session?.access_token ? retried.data.session : null;
 }
@@ -269,12 +273,19 @@ async function readErrorDetail(response: Response) {
 	return null;
 }
 
+// Let callers prevent a remote request if the scan became stale during local preparation.
+function ensureCurrentReceiptScan(isCurrent?: () => boolean) {
+	if (isCurrent?.() === false) throw new Error("Receipt scan canceled");
+}
+
 export async function uploadReceiptImage(
 	supabase: SupabaseClient,
 	userId: string,
 	asset: ReceiptImageAsset,
+	isCurrent?: () => boolean,
 ) {
 	const blob = await blobFromAsset(asset);
+	ensureCurrentReceiptScan(isCurrent);
 	const mimeType = normalizeMimeType(asset.mimeType || blob.type);
 	validateReceiptBlob(blob, mimeType);
 	const extension = extensionForMime(mimeType);
@@ -334,13 +345,16 @@ export async function analyzeReceiptImage(
 	supabase: SupabaseClient,
 	asset: ReceiptImageAsset,
 	userCategories?: UserCategoryForPrompt[] | null,
+	isCurrent?: () => boolean,
 ): Promise<ReceiptExtraction> {
-	const session = await getReceiptAuthSession(supabase);
+	const session = await getReceiptAuthSession(supabase, isCurrent);
+	ensureCurrentReceiptScan(isCurrent);
 	if (!session?.access_token) {
 		throw new Error("Sesi login tidak ditemukan. Silakan login ulang.");
 	}
 
 	const blob = await blobFromAsset(asset);
+	ensureCurrentReceiptScan(isCurrent);
 	const mimeType = normalizeMimeType(asset.mimeType || blob.type);
 	validateReceiptBlob(blob, mimeType);
 	const formData = new FormData();

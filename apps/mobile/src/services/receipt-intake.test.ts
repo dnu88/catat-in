@@ -79,6 +79,33 @@ describe("receipt intake helpers", () => {
 		expect(refreshSession).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["ocr", "upload"])("does not start %s if the scan was canceled while reading the photo", async (operation) => {
+		let current = true;
+		const upload = jest.fn();
+		const fetch = jest.spyOn(global, "fetch").mockResolvedValue({
+			ok: true,
+			blob: async () => {
+				current = false;
+				return new Blob(["image"], { type: "image/jpeg" });
+			},
+		} as Response);
+		const supabase = {
+			auth: { getSession: async () => ({ data: { session: { access_token: "token" } } }) },
+			storage: { from: () => ({ upload }) },
+		} as never;
+		const photo = { uri: "file:///receipt.jpg", mimeType: "image/jpeg" };
+		try {
+			const request = operation === "ocr"
+				? analyzeReceiptImage(supabase, photo, null, () => current)
+				: uploadReceiptImage(supabase, "user-1", photo, () => current);
+			await expect(request).rejects.toThrow("Receipt scan canceled");
+			expect(fetch).toHaveBeenCalledTimes(1);
+			expect(upload).not.toHaveBeenCalled();
+		} finally {
+			fetch.mockRestore();
+		}
+	});
+
 	it("rejects unsupported receipt upload MIME types before storage upload", async () => {
 		const upload = jest.fn();
 		const originalFetch = global.fetch;

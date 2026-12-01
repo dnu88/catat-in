@@ -1,5 +1,8 @@
 import React from "react";
-import { Alert } from "react-native";
+import { Alert, Platform } from "react-native";
+import * as ImagePicker from "expo-image-picker";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { analyzeReceiptImage, uploadReceiptImage, type ReceiptExtraction } from "../src/services/receipt-intake";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { classifyTransactionTextBatch } from "../src/services/transaction-classifier";
 import { EntryPersistenceError, saveEntry, reconcileEntry } from "../src/services/transaction-entry-persistence";
@@ -215,6 +218,284 @@ function renderCapture() {
 		</I18nProvider>,
 	);
 }
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason: Error) => void;
+	const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+	return { promise, resolve, reject };
+}
+
+describe("Capture receipt scan progress on web", () => {
+	const originalOS = Object.getOwnPropertyDescriptor(Platform, "OS")!;
+	const picker = jest.mocked(ImagePicker.launchImageLibraryAsync);
+	const analyze = jest.mocked(analyzeReceiptImage);
+	const upload = jest.mocked(uploadReceiptImage);
+	const photo = { uri: "file:///receipt.jpg", width: 100, height: 200 };
+	const extraction: ReceiptExtraction = { total_amount: 25000, merchant: "Kedai", date: "2026-10-02", confidence: 0.96 };
+
+	beforeEach(() => {
+		Object.defineProperty(Platform, "OS", { configurable: true, value: "web" });
+		mockSimplePremiumExperience = true;
+		mockSimpleNavigation = true;
+		mockTransactionEntryV2 = true;
+		picker.mockReset();
+		analyze.mockReset();
+		upload.mockReset().mockResolvedValue("user-1/receipt.jpg");
+	});
+
+	afterEach(() => {
+		Object.defineProperty(Platform, "OS", originalOS);
+		mockSimplePremiumExperience = false;
+		mockCanCreate = true;
+		mockActiveContext = { type: "personal" };
+		mockEntitlementData = null;
+	});
+
+	async function selectPhoto() {
+		picker.mockResolvedValueOnce({ canceled: false, assets: [photo] });
+		fireEvent.press(await screen.findByTestId(mockSimplePremiumExperience ? "capture-composer-receipt" : "capture-mode-Foto"));
+		fireEvent.press(await screen.findByTestId("capture-receipt-pick"));
+		await waitFor(() => expect(analyze).toHaveBeenCalledTimes(1));
+	}
+
+	const invalidations = ["finance context changes", "edit permission is lost", "Back leaves Foto", "photo entitlement locks"] as const;
+	function invalidate(view: ReturnType<typeof renderCapture>, cause: typeof invalidations[number]) {
+		if (cause === "Back leaves Foto") {
+			const back = screen.getByTestId("capture-receipt-back");
+			expect(back).not.toBeDisabled();
+			fireEvent.press(back);
+			return;
+		}
+		if (cause === "finance context changes") {
+			mockActiveContext = { type: "household", householdId: mockHouseholdId, role: "owner" };
+		} else if (cause === "edit permission is lost") {
+			mockCanCreate = false;
+		} else {
+			mockEntitlementData = { photo_limit: 0 };
+		}
+		view.rerender(<I18nProvider><ThemeProvider><CaptureScreen /></ThemeProvider></I18nProvider>);
+	}
+
+	it.each(invalidations)("discards a late picker result when %s", async (cause) => {
+		const result = deferred<ImagePicker.ImagePickerResult>();
+		picker.mockReturnValueOnce(result.promise);
+		const view = renderCapture();
+		fireEvent.press(await screen.findByTestId("capture-composer-receipt"));
+		fireEvent.press(screen.getByTestId("capture-receipt-pick"));
+		expect(picker).toHaveBeenCalledTimes(1);
+		invalidate(view, cause);
+		await act(async () => result.resolve({ canceled: false, assets: [photo] }));
+		expect(analyze).not.toHaveBeenCalled();
+		expect(upload).not.toHaveBeenCalled();
+		expect(screen.queryByTestId("transaction-review")).toBeNull();
+		if (cause === "finance context changes" || cause === "edit permission is lost") {
+			expect(screen.getByTestId("capture-receipt-pick")).toHaveTextContent("Pilih Foto Struk");
+		} else {
+			expect(screen.queryByTestId("capture-receipt-pick")).toBeNull();
+		}
+	});
+
+	it.each(invalidations)("does not upload late OCR when %s", async (cause) => {
+		const receipt = deferred<ReceiptExtraction>();
+		analyze.mockReturnValueOnce(receipt.promise);
+		const view = renderCapture();
+		await selectPhoto();
+		invalidate(view, cause);
+		await act(async () => receipt.resolve(extraction));
+		expect(upload).not.toHaveBeenCalled();
+		expect(screen.queryByTestId("transaction-review")).toBeNull();
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+		if (cause === "finance context changes" || cause === "edit permission is lost") {
+			expect(screen.getByTestId("capture-receipt-pick")).toHaveTextContent("Pilih Foto Struk");
+		} else {
+			expect(screen.getByTestId("capture-composer")).toBeTruthy();
+		}
+	});
+
+	it("allows another chooser gesture even if the earlier chooser never settles", async () => {
+		const original = deferred<ImagePicker.ImagePickerResult>();
+		picker.mockReturnValueOnce(original.promise).mockResolvedValueOnce({ canceled: false, assets: [photo] });
+		analyze.mockReturnValue(new Promise(() => {}));
+		renderCapture();
+		fireEvent.press(await screen.findByTestId("capture-composer-receipt"));
+		const pick = screen.getByTestId("capture-receipt-pick");
+		fireEvent.press(pick);
+		expect(picker).toHaveBeenCalledTimes(1); // Must not await permission before opening on web.
+		fireEvent.press(pick);
+		expect(picker).toHaveBeenCalledTimes(2);
+		await waitFor(() => expect(analyze).toHaveBeenCalledTimes(1));
+		await act(async () => original.resolve({ canceled: false, assets: [{ ...photo, uri: "file:///stale.jpg" }] }));
+		expect(analyze).toHaveBeenCalledTimes(1);
+		expect(analyze.mock.calls[0][1].uri).toBe(photo.uri);
+	});
+
+	it("shows receipt progress and changes phase after 2.5 seconds", async () => {
+		jest.useFakeTimers();
+		try {
+			analyze.mockReturnValue(new Promise(() => {}));
+			const view = renderCapture();
+			try {
+				await act(async () => fireEvent.press(screen.getByTestId("capture-composer-receipt")));
+				picker.mockResolvedValueOnce({ canceled: false, assets: [photo] });
+				await act(async () => fireEvent.press(screen.getByTestId("capture-receipt-pick")));
+				expect(screen.getByTestId("capture-receipt-scan-card")).toBeTruthy();
+				const status = screen.getByTestId("capture-receipt-scan-status");
+				expect(status).toHaveTextContent("Memindai struk…");
+				expect(screen.getByText(/Membaca struk/)).toBeTruthy();
+				expect(screen.getByText(/Mengenali nominal & tanggal/)).toBeTruthy();
+				expect(screen.getByTestId("capture-receipt-pick")).toBeDisabled();
+				expect(screen.getByTestId("capture-receipt-scan-cancel")).toHaveTextContent("Batalkan");
+				expect(screen.getByTestId("capture-receipt-scan-change")).toHaveTextContent("Ganti Foto");
+				act(() => jest.advanceTimersByTime(2499));
+				expect(status).toHaveTextContent("Memindai struk…");
+				act(() => jest.advanceTimersByTime(1));
+				expect(status).toHaveTextContent("Menyusun transaksi");
+			} finally {
+				view.unmount();
+			}
+		} finally {
+			jest.useRealTimers();
+		}
+	});
+
+	it("cancels the scan, drops the photo and does not upload or open review on late success", async () => {
+		const receipt = deferred<ReceiptExtraction>();
+		analyze.mockReturnValueOnce(receipt.promise);
+		renderCapture();
+		await selectPhoto();
+		fireEvent.press(screen.getByTestId("capture-receipt-scan-cancel"));
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+		expect(screen.getByTestId("capture-receipt-pick")).not.toBeDisabled();
+		expect(screen.getByTestId("capture-receipt-pick")).toHaveTextContent("Pilih Foto Struk");
+		await act(async () => receipt.resolve(extraction));
+		expect(analyze).toHaveBeenCalledTimes(1);
+		expect(upload).not.toHaveBeenCalled();
+		expect(screen.queryByTestId("transaction-review")).toBeNull();
+	});
+
+	it.each(["success", "error"])("keeps the replacement running after the original finishes with %s", async (outcome) => {
+		const original = deferred<ReceiptExtraction>();
+		const replacement = deferred<ReceiptExtraction>();
+		analyze.mockReturnValueOnce(original.promise).mockReturnValueOnce(replacement.promise);
+		renderCapture();
+		await selectPhoto();
+
+		// Reselect the exact URI explicitly; this is a fresh scan, not auto-retry.
+		picker.mockResolvedValueOnce({ canceled: false, assets: [photo] });
+		fireEvent.press(screen.getByTestId("capture-receipt-scan-change"));
+		await waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
+		expect(analyze.mock.calls[1][1].uri).toBe(photo.uri);
+
+		await act(async () => {
+			if (outcome === "success") original.resolve(extraction);
+			else original.reject(new Error("Original receipt failed"));
+		});
+		expect(screen.getByTestId("capture-receipt-scan-card")).toBeTruthy();
+		expect(screen.getByTestId("capture-receipt-pick")).toBeDisabled();
+		expect(screen.queryByText("Original receipt failed")).toBeNull();
+		expect(screen.queryByTestId("transaction-review")).toBeNull();
+		expect(upload).not.toHaveBeenCalled();
+
+		await act(async () => replacement.resolve({ ...extraction, merchant: "Replacement receipt" }));
+		expect(await screen.findByTestId("transaction-review")).toBeTruthy();
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+		expect(analyze).toHaveBeenCalledTimes(2);
+		expect(upload).toHaveBeenCalledTimes(1);
+	});
+
+	it("stays idle if the replacement picker is dismissed", async () => {
+		const original = deferred<ReceiptExtraction>();
+		analyze.mockReturnValueOnce(original.promise);
+		renderCapture();
+		await selectPhoto();
+		picker.mockResolvedValueOnce({ canceled: true, assets: null });
+		fireEvent.press(screen.getByTestId("capture-receipt-scan-change"));
+		await waitFor(() => expect(picker).toHaveBeenCalledTimes(2));
+		await act(async () => original.reject(new Error("Original receipt failed")));
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+		expect(screen.getByTestId("capture-receipt-pick")).toHaveTextContent("Pilih Foto Struk");
+		expect(screen.queryByText("Original receipt failed")).toBeNull();
+		expect(analyze).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not open a stale review when cancellation happens during upload", async () => {
+		const pendingUpload = deferred<string>();
+		analyze.mockResolvedValueOnce(extraction);
+		upload.mockReturnValueOnce(pendingUpload.promise);
+		renderCapture();
+		await selectPhoto();
+		await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+		fireEvent.press(screen.getByTestId("capture-receipt-scan-cancel"));
+		await act(async () => pendingUpload.resolve("user-1/canceled.jpg"));
+		expect(screen.queryByTestId("transaction-review")).toBeNull();
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+	});
+
+	it("keeps the legacy picker and Process button when polish is off", async () => {
+		mockSimplePremiumExperience = false;
+		mockSimpleNavigation = false;
+		analyze.mockReturnValue(new Promise(() => {}));
+		renderCapture();
+		await selectPhoto();
+		expect(screen.queryByTestId("capture-receipt-scan-card")).toBeNull();
+		expect(screen.getByTestId("capture-receipt-pick")).not.toBeDisabled();
+		expect(screen.getByTestId("capture-receipt-pick")).toHaveTextContent("Ganti Foto Struk");
+		expect(screen.getByTestId("capture-receipt-process")).toBeDisabled();
+	});
+
+	it("shows English progress without restructuring the non-simple Process button", async () => {
+		mockSimpleNavigation = false;
+		const getItem = jest.mocked(AsyncStorage.getItem);
+		const previous = getItem.getMockImplementation()!;
+		getItem.mockImplementation(async (key) => key === "kaswise:language-preference" ? "en" : null);
+		try {
+			analyze.mockReturnValue(new Promise(() => {}));
+			renderCapture();
+			await selectPhoto();
+			expect(screen.getByText("Scanning receipt…")).toBeTruthy();
+			expect(screen.getByText(/Reading receipt/)).toBeTruthy();
+			expect(screen.getByText(/Detecting amount & date/)).toBeTruthy();
+			expect(screen.getByText(/Building transaction/)).toBeTruthy();
+			expect(screen.getByTestId("capture-receipt-scan-cancel")).toHaveTextContent("Cancel");
+			expect(screen.getByTestId("capture-receipt-scan-change")).toHaveTextContent("Change photo");
+			expect(screen.getByTestId("capture-receipt-process")).toBeDisabled();
+		} finally {
+			getItem.mockImplementation(previous);
+		}
+	});
+
+	it("retries the same failed photo in simple mode without reopening the picker", async () => {
+		mockTransactionEntryV2 = false;
+		analyze.mockRejectedValueOnce(new Error("Retry scan")).mockReturnValue(new Promise(() => {}));
+		renderCapture();
+		await selectPhoto();
+		const retry = await screen.findByTestId("capture-error-retry");
+		act(() => {
+			fireEvent.press(retry);
+			fireEvent.press(retry);
+		});
+		await waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
+		expect(picker).toHaveBeenCalledTimes(1);
+		expect(screen.getByTestId("capture-receipt-scan-card")).toBeTruthy();
+	});
+
+	it("only starts one retry when Process is tapped twice before the busy render", async () => {
+		mockSimpleNavigation = false;
+		analyze.mockRejectedValueOnce(new Error("Retry scan")).mockReturnValue(new Promise(() => {}));
+		renderCapture();
+		await selectPhoto();
+		await waitFor(() => expect(screen.getByTestId("capture-receipt-process")).not.toBeDisabled());
+		const processButton = screen.getByTestId("capture-receipt-process");
+		act(() => {
+			fireEvent.press(processButton);
+			fireEvent.press(processButton);
+		});
+		await act(async () => {});
+		expect(analyze).toHaveBeenCalledTimes(2);
+		expect(screen.getByTestId("capture-receipt-scan-card")).toBeTruthy();
+	});
+});
 
 describe("Capture premium presentation gate", () => {
 	it("shows the membership display name, never the household UUID", async () => {

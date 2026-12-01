@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
 	ActivityIndicator,
 	Alert,
@@ -71,6 +71,7 @@ import { financeContextLabel } from "../../src/components/finance-context-label"
 import { useEntitlements } from "../../src/hooks/useEntitlements";
 import { featureFlags } from "../../src/config/features";
 import { useDraftExitGuard } from "../../src/features/capture/use-draft-exit-guard";
+import { ReceiptScanProgress } from "../../src/features/capture/ReceiptScanProgress";
 import {
 	getVoiceAuthSession,
 	processVoiceTransaction,
@@ -596,7 +597,9 @@ export default function CaptureScreen() {
 	const [categoryDiscipline, setCategoryDiscipline] = useState(false);
 	const [walletId, setWalletId] = useState<string | null>(null);
 	const [walletLoading, setWalletLoading] = useState(false);
-	const [submitting, setSubmitting] = useState(false);
+	const [submittingOther, setSubmitting] = useState(false);
+	const [receiptScanPending, setReceiptScanPending] = useState(false);
+	const submitting = submittingOther || receiptScanPending;
 	const [queuedMessage, setQueuedMessage] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [optimisticTransaction, setOptimisticTransaction] = useState<any | null>(null);
@@ -616,6 +619,34 @@ export default function CaptureScreen() {
 		}
 	}, [activeMode, ent, receiptDrafts.length]);
 	const autoProcessReceiptRef = useRef<string | null>(null);
+	// Only the current polished picker/scan may continue after an async boundary.
+	const receiptPickerRef = useRef<symbol | null>(null);
+	const receiptScanRef = useRef<symbol | null>(null);
+	const pickedReceiptRef = useRef<ReceiptImageAsset | null>(null);
+	const receiptContextId = activeContext.type === "household" ? activeContext.householdId : null;
+	const receiptLocked = photoLocked(ent);
+	const canUseReceipt = activeMode === "Foto" && canCreate && !receiptLocked;
+	const invalidateReceiptWork = useCallback(() => {
+		receiptPickerRef.current = null;
+		if (receiptScanRef.current) {
+			receiptScanRef.current = null;
+			setReceiptScanPending(false);
+		}
+		if (pickedReceiptRef.current) {
+			autoProcessReceiptRef.current = pickedReceiptRef.current.uri;
+			pickedReceiptRef.current = null;
+			setReceiptAsset(null);
+		}
+	}, []);
+	// Invalidate at commit, before promise continuations or the auto-process effect.
+	useLayoutEffect(() => {
+		invalidateReceiptWork();
+	}, [polish, receiptContextId, canCreate, activeMode, receiptLocked, invalidateReceiptWork]);
+	useLayoutEffect(() => () => {
+		receiptPickerRef.current = null;
+		receiptScanRef.current = null;
+		pickedReceiptRef.current = null;
+	}, []);
 	const openManualEntry = () => requestCaptureExit(() => router.push("/(tabs)/transaction-new"));
 	const [receiptPath, setReceiptPath] = useState<string | null>(null);
 	const [receiptExtraction, setReceiptExtraction] = useState<ReceiptExtraction | null>(null);
@@ -1052,7 +1083,10 @@ export default function CaptureScreen() {
 	};
 
 	const pickReceiptImage = async () => {
-		if (completedRef.current) return;
+		if (completedRef.current || (polish && (!canUseReceipt || receiptScanRef.current))) return;
+		const pickerId = polish ? Symbol() : null;
+		if (pickerId) receiptPickerRef.current = pickerId;
+		const isCurrent = () => !pickerId || receiptPickerRef.current === pickerId;
 		setError(null);
 		setQueuedMessage(null);
 		setReceiptDrafts([]);
@@ -1061,30 +1095,49 @@ export default function CaptureScreen() {
 		setReceiptMode("total");
 		setReceiptDiscrepancyAcked(false);
 
-		const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-		if (!permission.granted) {
-			setError(
-				tx.photoPermission,
-			);
-			return;
+		try {
+			// Polish is web-only: open the chooser on the original user gesture.
+			// Keep the permission flow unchanged for legacy web and native.
+			if (!polish) {
+				const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+				if (!permission.granted) {
+					setError(tx.photoPermission);
+					return;
+				}
+			}
+
+			const result = await ImagePicker.launchImageLibraryAsync({
+				mediaTypes: ["images"],
+				quality: 0.82,
+				allowsEditing: false,
+			});
+
+			if (!isCurrent() || result.canceled || !result.assets[0]) return;
+			const asset = result.assets[0];
+			// An explicit selection counts as new even when the picker returns the same URI.
+			autoProcessReceiptRef.current = null;
+			const picked = { uri: asset.uri, fileName: asset.fileName, mimeType: asset.mimeType };
+			if (polish) pickedReceiptRef.current = picked;
+			setReceiptAsset(picked);
+		} catch (pickerError) {
+			if (!polish) throw pickerError;
+			if (!isCurrent()) return;
+			Sentry.captureException(pickerError);
+			setError(pickerError instanceof Error ? pickerError.message : tx.systemError);
+		} finally {
+			if (pickerId && isCurrent()) receiptPickerRef.current = null;
 		}
-
-		const result = await ImagePicker.launchImageLibraryAsync({
-			mediaTypes: ["images"],
-			quality: 0.82,
-			allowsEditing: false,
-		});
-
-		if (result.canceled || !result.assets[0]) return;
-		const asset = result.assets[0];
-		autoProcessReceiptRef.current = null;
-		setReceiptAsset({
-			uri: asset.uri,
-			fileName: asset.fileName,
-			mimeType: asset.mimeType,
-		});
 	};
 
+	const cancelReceiptScan = () => {
+		if (!receiptScanRef.current) return false;
+		invalidateReceiptWork();
+		return true;
+	};
+
+	const changeReceiptDuringScan = () => {
+		if (cancelReceiptScan()) void pickReceiptImage();
+	};
 
 	const isRowLevelSecurityError = (error: unknown) =>
 		error instanceof Error &&
@@ -1093,27 +1146,36 @@ export default function CaptureScreen() {
 	const uploadReceiptImageBestEffort = async (
 		userId: string,
 		asset: ReceiptImageAsset,
+		isCurrent?: () => boolean,
 	) => {
 		try {
-			return await uploadReceiptImage(supabase, userId, asset);
+			return await uploadReceiptImage(supabase, userId, asset, isCurrent);
 		} catch (uploadError) {
-			console.error("Receipt image upload skipped:", uploadError);
+			if (isCurrent?.() !== false) console.error("Receipt image upload skipped:", uploadError);
 			return null;
 		}
 	};
 
 	const submitReceiptPhoto = async () => {
+		if (polish && (!canUseReceipt || receiptScanRef.current || pickedReceiptRef.current !== receiptAsset)) return;
 		if (entryV2 && !canCreate) {
 			setError(tx.viewerNoticeV2);
 			return;
 		}
 		if (!receiptAsset || submitting) return;
-		setSubmitting(true);
+		// Claim synchronously: submitting state alone does not guard two taps in one render.
+		const requestId = polish ? Symbol() : null;
+		if (requestId) receiptScanRef.current = requestId;
+		const isCurrent = () => !requestId || receiptScanRef.current === requestId;
+		const scanGuard = requestId ? isCurrent : undefined;
+		if (requestId) setReceiptScanPending(true);
+		else setSubmitting(true);
 		setError(null);
 		setQueuedMessage(null);
 
 		try {
-			const session = await getReceiptAuthSession(supabase);
+			const session = await getReceiptAuthSession(supabase, scanGuard);
+			if (!isCurrent()) return;
 			if (!session?.access_token) {
 				throw new Error(tx.sessionMissing);
 			}
@@ -1129,17 +1191,17 @@ export default function CaptureScreen() {
 				supabase,
 				receiptAsset,
 				userCategoriesForDiscipline(receiptDiscipline),
+				scanGuard,
 			);
+			if (!isCurrent()) return;
 			void refreshEntitlements();
+			const uploadedPath = await uploadReceiptImageBestEffort(userId, receiptAsset, scanGuard);
+			if (!isCurrent()) return;
 			if (entryV2) {
 				// Receipt defaults to ONE total transaction; the per-item split
 				// is an explicit user choice in the review. Both modes are built
 				// by the same pure adapter and the choice is enforced again
 				// before saving, so a batch that does not add up is never written.
-				const uploadedPath = await uploadReceiptImageBestEffort(
-					userId,
-					receiptAsset,
-				);
 				const mode = receiptDraftMode(extraction);
 				const imageDrafts = receiptDraftsForMode(
 					extraction,
@@ -1150,6 +1212,7 @@ export default function CaptureScreen() {
 				if (imageDrafts.length === 0) {
 					throw new Error(tx.receiptAmountMissing);
 				}
+				if (requestId) pickedReceiptRef.current = null;
 				setReceiptPath(uploadedPath);
 				setReceiptExtraction(extraction);
 				setReceiptMode(mode === "items" ? "items" : "total");
@@ -1163,7 +1226,6 @@ export default function CaptureScreen() {
 				);
 				return;
 			}
-			const uploadedPath = await uploadReceiptImageBestEffort(userId, receiptAsset);
 			const drafts = receiptExtractionToDrafts(extraction);
 			if (drafts.length === 0) {
 				throw new Error(
@@ -1172,11 +1234,13 @@ export default function CaptureScreen() {
 			}
 			setReceiptPath(uploadedPath);
 			setReceiptExtraction(extraction);
+			if (requestId) pickedReceiptRef.current = null;
 			setReceiptDrafts(drafts);
 			setQueuedMessage(
 				tx.receiptReadSuccess,
 			);
 		} catch (error) {
+			if (!isCurrent()) return;
 			Sentry.captureException(error);
 			setError(
 				error instanceof Error
@@ -1184,16 +1248,22 @@ export default function CaptureScreen() {
 					: tx.receiptProcessFallback,
 			);
 		} finally {
-			setSubmitting(false);
+			if (isCurrent()) {
+				if (requestId) {
+					receiptScanRef.current = null;
+					setReceiptScanPending(false);
+				} else setSubmitting(false);
+			}
 		}
 	};
 
 	useEffect(() => {
 		if (!receiptAsset || submitting || receiptDrafts.length > 0) return;
+		if (polish && (!canUseReceipt || pickedReceiptRef.current !== receiptAsset)) return;
 		if (autoProcessReceiptRef.current === receiptAsset.uri) return;
 		autoProcessReceiptRef.current = receiptAsset.uri;
 		void submitReceiptPhoto();
-	}, [receiptAsset, receiptDrafts.length, submitting]);
+	}, [receiptAsset, receiptDrafts.length, submitting, polish, canUseReceipt]);
 
 	const confirmReceiptDraft = async () => {
 		if (entryV2 && !canCreate) {
@@ -1301,6 +1371,7 @@ export default function CaptureScreen() {
 		completedRef.current;
 	const isError = Boolean(error) || displayedTransaction?.status === "error";
 	const isProcessing = Boolean(transactionId) && !isSuccess && !isError;
+	const receiptScanning = polish && canUseReceipt && Boolean(receiptAsset) && receiptScanPending;
 	// Simple mode renders exactly one workspace state at a time.
 	const isReview =
 		!isSuccess &&
@@ -1319,7 +1390,7 @@ export default function CaptureScreen() {
 						: "idle";
 	const showWorkspaceIdle = entryV2
 		? entryState.phase === "idle"
-		: !simple || workspace === "idle";
+		: !simple || workspace === "idle" || receiptScanning;
 
 	// Auto-dismiss success state after 10 seconds so user can immediately record another transaction.
 	useEffect(() => {
@@ -1371,6 +1442,7 @@ export default function CaptureScreen() {
 	}, [displayedTransaction, envelopeSuggestion, isSuccess, supabase]);
 
 	const resetCapture = (clearText = true) => {
+		if (polish) invalidateReceiptWork();
 		if (successTimerRef.current) {
 			clearTimeout(successTimerRef.current);
 			successTimerRef.current = null;
@@ -1400,6 +1472,12 @@ export default function CaptureScreen() {
 	const retryCapture = () => {
 		const shouldReprocessReceipt =
 			simple && Boolean(receiptAsset) && receiptDrafts.length === 0;
+		if (polish && shouldReprocessReceipt && receiptAsset && pickedReceiptRef.current === receiptAsset) {
+			// A failed scan still owns this photo. Resetting Capture would revoke it.
+			autoProcessReceiptRef.current = receiptAsset.uri;
+			void submitReceiptPhoto();
+			return;
+		}
 		resetCapture(false);
 		if (shouldReprocessReceipt) {
 			// Claim the auto-process ref before the manual retry, exactly like the
@@ -2121,6 +2199,7 @@ export default function CaptureScreen() {
 			reconcileState === "checking");
 	const premiumProcessing =
 		submitting || entryBusy || reconcileState === "checking";
+	const receiptBackDisabled = submittingOther || entryBusy || reconcileState === "checking" || premiumUnknownActive;
 	const premiumUnknownOutcome = premiumUnknownActive
 		? {
 				message:
@@ -2336,21 +2415,26 @@ export default function CaptureScreen() {
 								testID="capture-receipt-back"
 								accessibilityRole="button"
 								accessibilityLabel={isEn ? "Back to entry menu" : "Kembali ke menu pencatatan"}
-								accessibilityState={{ disabled: premiumProcessing || premiumUnknownActive }}
-								disabled={premiumProcessing || premiumUnknownActive}
-								style={[styles.receiptBackButton, (premiumProcessing || premiumUnknownActive) && { opacity: 0.5 }]}
+								accessibilityState={{ disabled: receiptBackDisabled }}
+								disabled={receiptBackDisabled}
+								style={[styles.receiptBackButton, receiptBackDisabled && { opacity: 0.5 }]}
 								onPress={() => {
-									if (premiumProcessing || premiumUnknownActive) return;
+									if (receiptBackDisabled) return;
+									if (polish) invalidateReceiptWork();
 									setActiveMode(receiptReturnMode.current);
 								}}
 							>
 								<Text style={styles.receiptBackText}>{isEn ? "← Back" : "← Kembali"}</Text>
 							</Pressable>
-							<View style={styles.receiptPickerCard}>
-								{receiptAsset ? <Image source={{ uri: receiptAsset.uri }} style={styles.receiptPreviewImage} /> : <Text style={styles.receiptPlaceholderText}>{tx.receiptPlaceholder}</Text>}
-							</View>
+							{receiptScanning && receiptAsset ? (
+								<ReceiptScanProgress uri={receiptAsset.uri} isEn={isEn} onCancel={cancelReceiptScan} onChange={changeReceiptDuringScan} />
+							) : (
+								<View style={styles.receiptPickerCard}>
+									{receiptAsset ? <Image source={{ uri: receiptAsset.uri }} style={styles.receiptPreviewImage} /> : <Text style={styles.receiptPlaceholderText}>{tx.receiptPlaceholder}</Text>}
+								</View>
+							)}
 							{simple ? null : renderWalletSelector()}
-							<Pressable testID="capture-receipt-pick" accessibilityRole="button" style={styles.secondaryButton} onPress={pickReceiptImage}>
+							<Pressable testID="capture-receipt-pick" accessibilityRole="button" style={receiptScanning ? [styles.secondaryButton, { opacity: 0.5 }] : styles.secondaryButton} onPress={pickReceiptImage} disabled={receiptScanning || undefined}>
 								<Text style={styles.secondaryButtonText}>{receiptAsset ? tx.changeReceiptPhoto : tx.chooseReceiptPhoto}</Text>
 							</Pressable>
 							{simple ? null : (
@@ -2854,7 +2938,7 @@ export default function CaptureScreen() {
 					</View>
 				) : null}
 
-				{!entryV2 && (isProcessing || (simple && submitting && !isSuccess && !isError)) && (
+				{!entryV2 && !receiptScanning && (isProcessing || (simple && submitting && !isSuccess && !isError)) && (
 					<View key="capture-processing" testID="capture-processing" style={styles.feedbackCard}>
 						<View style={styles.feedbackIconWrap}>
 							<KaswiseIcon
