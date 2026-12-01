@@ -71,6 +71,13 @@ describe("validasi sub baru", () => {
     expect(result).toEqual({ ok: false, reason: "parent_is_sub" });
   });
 
+  test("nama pendek yang berbeda makna tidak dianggap mirip", () => {
+    // Regresi smoke: membuat "Roti" ditolak karena dianggap mirip "Kopi"
+    // (jarak Levenshtein 2 pada nama 4 huruf).
+    const result = validateSubCategory({ ...baseInput, name: "Roti" });
+    expect(result.ok).toBe(true);
+  });
+
   test("kemiripan id/en dan typo kecil ditolak dengan saran yang ada", () => {
     const equivalent = validateSubCategory({ ...baseInput, name: "Coffee" });
     expect(equivalent.ok).toBe(false);

@@ -147,7 +147,11 @@ export function findSimilarCategory(
   if (!trimmed) return null;
   for (const candidate of candidates) {
     if (areSubNamesEquivalent(candidate.name, trimmed)) return candidate;
-    if (nameDistance(candidate.name, trimmed) <= 2) return candidate;
+    // Ambang toleransi harus ikut panjang nama: "Kopi" vs "Roti" berjarak 2
+    // huruf tapi maknanya beda, sementara "Kopi" vs "Kopy" jelas typo.
+    const shortest = Math.min(candidate.name.trim().length, trimmed.length);
+    const tolerance = Math.max(1, Math.floor(shortest * 0.34));
+    if (nameDistance(candidate.name, trimmed) <= tolerance) return candidate;
   }
   return null;
 }
