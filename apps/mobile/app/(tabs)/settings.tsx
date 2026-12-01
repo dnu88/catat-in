@@ -39,6 +39,34 @@ import { useNotificationSettings } from "../../src/components/settings/useNotifi
  * JSX. Extracted once here so the simple layout and the premium grouping render
  * exactly the same rows (same testIDs, same behaviour, one source of truth).
  */
+/**
+ * Baris "Kelola kategori" hanya muncul kalau hierarki dua tingkat aktif untuk
+ * akun ini (flag global atau allowlist per user).
+ */
+function SettingsCategoriesRow({ language }: { language: string }) {
+	const [enabled, setEnabled] = useState(featureFlags.categoryHierarchy);
+	useEffect(() => {
+		if (!featureFlags.hasCategoryHierarchyUsers()) return;
+		let alive = true;
+		void (async () => {
+			const { getCurrentUserId } = await import("../../src/services/currentUser");
+			const userId = await getCurrentUserId();
+			if (alive) setEnabled(featureFlags.isCategoryHierarchyUser(userId));
+		})();
+		return () => {
+			alive = false;
+		};
+	}, []);
+	if (!enabled) return null;
+	return (
+		<SettingsNavigationRow testID="settings-categories-manage" icon="tag"
+			title={language === "id" ? "Kelola kategori" : "Manage categories"}
+			description={language === "id" ? "Buat sub-kategori, ganti nama, arsipkan, atau gabungkan." : "Add sub-categories, rename, archive, or merge."}
+			onPress={() => router.push("/categories-manage")}
+			premium={featureFlags.simplePremiumExperience} />
+	);
+}
+
 function SettingsRecordingRows({ language }: { language: string }) {
 	return (
 		<>
@@ -51,6 +79,7 @@ function SettingsRecordingRows({ language }: { language: string }) {
 				description={language === "id" ? "Atur batas pengeluaran per kategori." : "Set expense budgets by category."}
 				onPress={() => router.push("/(tabs)/budgets")}
 							premium={featureFlags.simplePremiumExperience} />
+			<SettingsCategoriesRow language={language} />
 			<SettingsNavigationRow testID="settings-bills" icon="bills"
 				title={language === "id" ? "Tagihan & pengingat" : "Bills & reminders"}
 				onPress={() => router.push("/(tabs)/bills")}
