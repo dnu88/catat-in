@@ -55,6 +55,7 @@ export interface Transaction {
 	nominal?: number | null;
 	amount: number;
 	kategori?: string | null;
+	category_id?: string | null;
 	category: string;
 	catatan?: string | null;
 	description: string;

@@ -8,6 +8,8 @@ import {
 	waitFor,
 } from "@testing-library/react-native";
 
+import { listCategories } from "../src/services/categories";
+import * as merchantRules from "../src/services/merchant-rules";
 import CaptureScreen from "../app/(tabs)/capture";
 import { I18nProvider } from "../src/i18n/i18n-context";
 import { ThemeProvider } from "../src/theme/theme-context";
@@ -328,6 +330,39 @@ describe("Capture text auto-save (aiAutosaveText)", () => {
 		expect(screen.getByTestId("auto-save-edit")).toBeTruthy();
 		expect(mockCreateTransaction).not.toHaveBeenCalled();
 		expect(mockDeleteTransaction).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("auto-saves a learned merchant category by its exact active ID (initial category list empty: %s)", async (initiallyEmpty) => {
+		setFlags({ categoryAiDiscipline: true });
+		const category = {
+			id: "learned-category", user_id: "user-1", name: "Kopi Langganan", type: "expense" as const,
+			parent_id: "food-root", is_default: false, is_archived: false, color: null, icon: null,
+			visual_locked_by_user: false, created_at: "2026-10-01",
+		};
+		const categories = jest.mocked(listCategories);
+		const previous = categories.getMockImplementation()!;
+		const food = { ...category, id: "food-root", name: "Food & Beverage", is_default: true, parent_id: null };
+		categories.mockResolvedValue([food, category]);
+		if (initiallyEmpty) categories.mockResolvedValueOnce([]);
+		const rules = jest.spyOn(merchantRules, "listMerchantRules").mockResolvedValue([
+			{ id: "rule-1", merchant_norm: "kopi kenangan", category_id: category.id, category_name: "Old name", source: "correction", hits: 2 },
+		]);
+		try {
+			mockAnalyzeTransactionText.mockResolvedValue(safeExtraction());
+			await renderReady();
+			await submitText();
+			await waitFor(() => expect(rules).toHaveBeenCalled());
+			await waitFor(() => expect(mockSaveEntry).toHaveBeenCalledTimes(1));
+			expect(mockSaveEntry).toHaveBeenCalledWith(expect.objectContaining({
+				drafts: [expect.objectContaining({ category: category.name, categoryId: category.id })],
+				categories: [food, category],
+				autoConfirmed: true,
+			}));
+			expect(await screen.findByTestId("auto-save-toast")).toBeTruthy();
+		} finally {
+			categories.mockImplementation(previous);
+			rules.mockRestore();
+		}
 	});
 
 	it("edits the saved original ID without reopening a create draft", async () => {

@@ -42,7 +42,7 @@ import {
 	type MerchantRule,
 } from "../../src/services/merchant-rules";
 import { createCategory as createCategoryService } from "../../src/services/categories";
-import { getCurrentUserId } from "../../src/services/currentUser";import { areCategoryNamesEquivalent } from "../../src/services/category-taxonomy";
+import { getCurrentUserId } from "../../src/services/currentUser";
 import {
 	analyzeReceiptImage,
 	analyzeTransactionText,
@@ -57,8 +57,12 @@ import {
 } from "../../src/services/receipt-intake";
 import { listCategories, type Category } from "../../src/services/categories";
 import {
+	areCategoryNamesEquivalent,
 	getCategoryCanonicalId,
 	getLocalizedCategoryName,
+	getReceiptCategoryLabel,
+	isBuiltInCategoryRow,
+	isCategoryAvailable,
 } from "../../src/services/category-taxonomy";
 import {
 	classifyTransactionTextBatch,
@@ -91,6 +95,7 @@ import {
 	allDraftsValid,
 	validateDraft,
 	localToday,
+	resolveDraftCategory,
 	summariseDrafts,
 	unacknowledgedWarnings,
 	type DraftFieldErrors,
@@ -593,6 +598,8 @@ export default function CaptureScreen() {
 	const [transactionId, setTransactionId] = useState<string | null>(null);
 	const [wallets, setWallets] = useState<Wallet[]>([]);
 	const [categoryOptions, setCategoryOptions] = useState<Category[]>([]);
+	const receiptCategoriesRef = useRef(categoryOptions);
+	receiptCategoriesRef.current = categoryOptions;
 	// Saklar rilis 27 Nov: disiplin kategori aktif untuk user ini (allowlist).
 	const [categoryDiscipline, setCategoryDiscipline] = useState(false);
 	const [walletId, setWalletId] = useState<string | null>(null);
@@ -680,6 +687,8 @@ export default function CaptureScreen() {
 		entryContext,
 		createInitialEntryState,
 	);
+	const entryStateRef = useRef(entryState);
+	entryStateRef.current = entryState;
 	const entrySubmitLockRef = useRef(createSubmitLock());
 	const entryRequestIdRef = useRef<string | null>(null);
 	const entryFingerprintRef = useRef<string | null>(null);
@@ -713,6 +722,22 @@ export default function CaptureScreen() {
 	>("idle");
 	const entryPickerDraft =
 		entryPicker && entryState.drafts.find((draft) => draft.key === entryPicker.key);
+	const receiptPicker = entryPickerDraft?.source === "image";
+	const pickerCategories = entryPicker?.kind === "category" && entryPickerDraft
+		? categoryOptions.filter((category) => isCategoryAvailable(category, entryPickerDraft.transactionType))
+			.map((category) => ({
+				category,
+				label: receiptPicker ? getReceiptCategoryLabel(category.name, language, categoryOptions, category.id) : category.name,
+			}))
+		: [];
+	const pickerCategoryQualifier = (category: Category) => {
+		if (category.parent_id) {
+			const parent = categoryOptions.find((row) => row.id === category.parent_id && !row.is_archived);
+			return parent ? getReceiptCategoryLabel(parent.name, language, categoryOptions, parent.id)
+				: isEn ? "Subcategory" : "Subkategori";
+		}
+		return isBuiltInCategoryRow(category) ? (isEn ? "Built-in" : "Bawaan") : (isEn ? "Custom" : "Kustom");
+	};
 	const closeEntryPicker = () => setEntryPicker(null);
 
 	useEffect(() => {
@@ -1207,7 +1232,8 @@ export default function CaptureScreen() {
 					extraction,
 					mode,
 					resolveEntryWalletId(),
-					userCategoriesForDiscipline(receiptDiscipline),
+					receiptCategoriesRef.current,
+					receiptDiscipline,
 				);
 				if (imageDrafts.length === 0) {
 					throw new Error(tx.receiptAmountMissing);
@@ -1497,7 +1523,7 @@ export default function CaptureScreen() {
 										<View key={`${draft.description}-${index}`} style={styles.receiptItemRow}>
 											<Text style={styles.suggestionTitle}>{draft.description}</Text>
 											<Text style={styles.suggestionMeta}>
-												Rp {draft.amount.toLocaleString("id-ID")} · {draft.category} · {draft.date}
+												Rp {draft.amount.toLocaleString("id-ID")} · {getReceiptCategoryLabel(draft.category, language, categoryOptions)} · {draft.date}
 												{draft.quantity && draft.quantity > 1 ? ` · Qty ${draft.quantity}` : ""}
 											</Text>
 											{draft.reviewRequired ? <Text style={styles.suggestionWarning}>{tx.needsReview}</Text> : null}
@@ -1638,7 +1664,8 @@ export default function CaptureScreen() {
 			receiptExtraction,
 			mode,
 			resolveEntryWalletId(),
-			userCategoriesForDiscipline(categoryDiscipline),
+			categoryOptions,
+			categoryDiscipline,
 		);
 		if (drafts.length === 0) return;
 		setReceiptMode(mode);
@@ -1717,6 +1744,9 @@ export default function CaptureScreen() {
 				categoryOptions.length > 0
 					? categoryOptions
 					: await listCategories().catch(() => [] as Category[]);
+			if (categoryOptions.length === 0 && categoriesForClassification.length > 0) {
+				setCategoryOptions((current) => current.length > 0 ? current : categoriesForClassification);
+			}
 			// Saklar rilis 27 Nov: disiplin kategori per user (allowlist).
 			const discipline = featureFlags.isCategoryAiDisciplineUser(user.id);
 			setCategoryDiscipline(discipline);
@@ -1757,17 +1787,16 @@ export default function CaptureScreen() {
 			}).map(attachWallet);
 			// Discipline: aturan merchant→kategori dari koreksi user menang
 			// atas tebakan AI sebelum keputusan auto-save diambil.
-			if (categoryDiscipline) {
+			if (discipline) {
 				try {
-					const userId = await getCurrentUserId();
 					const rules = await listMerchantRules(
 						supabase,
-						userId,
+						user.id,
 						activeContext.type === "household"
 							? activeContext.householdId
 							: null,
 					).catch(() => [] as MerchantRule[]);
-					applyMerchantRulesToDrafts(readyDrafts, rules);
+					applyMerchantRulesToDrafts(readyDrafts, rules, categoriesForClassification);
 				} catch {
 					// Aturan gagal dimuat → lanjut tanpa aturan (perilaku AI biasa).
 				}
@@ -1795,9 +1824,7 @@ export default function CaptureScreen() {
 						name: wallet.name,
 						is_active: wallet.is_active,
 					})),
-					categories: categoryOptions.map((category) => ({
-						name: category.name,
-					})),
+					categories: categoriesForClassification,
 					canCreate,
 				},
 				confirmedByLocalClassifier: localConfirmsCategory,
@@ -1854,6 +1881,7 @@ export default function CaptureScreen() {
 				key,
 				patch: {
 					category: created.name,
+					categoryId: created.id,
 					extraction: mergeDraftExtraction(key, {
 						suggestedCategory: null,
 					}),
@@ -1900,8 +1928,13 @@ export default function CaptureScreen() {
 			}
 		}
 		await withSubmitLock(entrySubmitLockRef.current, async () => {
-			const drafts = entryState.drafts;
-			if (drafts.length === 0) return;
+			if (entryState.drafts.length === 0) return;
+			const savingReceipt = entryState.source === "image";
+			const drafts = entryState.drafts.map((draft) => {
+				if (draft.source !== "image" || draft.categoryId) return draft;
+				const category = resolveDraftCategory(draft, categoryOptions, categoryDiscipline);
+				return category?.id ? { ...draft, category: category.name, categoryId: category.id } : draft;
+			});
 
 			const fingerprint = draftFingerprint(drafts);
 			if (entryOutcomeUnknownRef.current && entryFingerprintRef.current !== fingerprint) {
@@ -1923,6 +1956,15 @@ export default function CaptureScreen() {
 			const generation = entryState.generation;
 
 			try {
+				// A category may have been archived while review was open. Validate
+				// the pinned ID against a fresh snapshot; never rebind it by name.
+				const saveCategories = savingReceipt ? await listCategories().catch(() => null) : categoryOptions;
+				if (savingReceipt) {
+					const latest = entryStateRef.current;
+					if (latest !== entryState && (latest.generation !== generation || latest.phase !== "saving")) return;
+				}
+				if (!saveCategories) throw new EntryPersistenceError("validation", tx.systemError);
+				if (savingReceipt) setCategoryOptions(saveCategories);
 				const result = await saveEntry({
 					requestId,
 					fingerprint,
@@ -1933,12 +1975,8 @@ export default function CaptureScreen() {
 						name: wallet.name,
 						is_active: wallet.is_active,
 					})),
-					categories: categoryOptions.map((category) => ({
-						name: category.name,
-						// P2: id diteruskan agar simpan menulis category_id.
-						id: category.id,
-					})),
-					// Saklar rilis 27 Nov: id hanya ditulis bila user allowlist.
+					categories: saveCategories,
+					// Saklar mengatur pencocokan alias AI, bukan pilihan kustom yang persis.
 					categoryDiscipline,
 					// Simpan otomatis (teks sudah jelas) = final, tidak masuk antrean
 					// "Perlu dicek" lagi. Sumbernya parameter `auto`, bukan state
@@ -1977,9 +2015,7 @@ export default function CaptureScreen() {
 											householdId,
 											draft.merchant as string,
 											draft.category.trim(),
-											categoryOptions.find((option) =>
-												areCategoryNamesEquivalent(option.name, draft.category),
-											)?.id ?? null,
+											resolveDraftCategory(draft, saveCategories, categoryDiscipline)?.id ?? null,
 										),
 								),
 							);
@@ -2165,6 +2201,11 @@ export default function CaptureScreen() {
 	const savedTransactions: Transaction[] = entrySaved?.transactions ?? [];
 	const firstSavedTransaction = savedTransactions[0];
 	const successDrafts = entryState.drafts;
+	const savedCategory = firstSavedTransaction?.category ?? successDrafts[0]?.category ?? null;
+	const successCategory = savedCategory && entryState.source === "image"
+		? getReceiptCategoryLabel(savedCategory, language, categoryOptions,
+			firstSavedTransaction?.category_id ?? (successDrafts.length === 1 ? successDrafts[0]?.categoryId : undefined))
+		: savedCategory;
 	const destinationWalletLabel = (() => {
 		const destinationId =
 			firstSavedTransaction?.wallet_id ?? successDrafts[0]?.walletId;
@@ -2284,7 +2325,9 @@ export default function CaptureScreen() {
 					description:
 						draft.description || draft.merchant || tx.modeLabels.Teks,
 					amount: draft.amount,
-					category: draft.category || "—",
+					category: (draft.source === "image"
+						? getReceiptCategoryLabel(draft.category, language, categoryOptions, draft.categoryId)
+						: draft.category) || "—",
 					walletName:
 						wallets.find((wallet) => wallet.id === draft.walletId)?.name ?? "—",
 					hasWarning: unacknowledgedWarnings(draft).length > 0,
@@ -2294,7 +2337,7 @@ export default function CaptureScreen() {
 					),
 				};
 			}),
-		[entryState.drafts, entryErrors, wallets, categoryOptions, canCreate, tx.modeLabels.Teks],
+		[entryState.drafts, entryErrors, wallets, categoryOptions, canCreate, language, tx.modeLabels.Teks],
 	);
 	const premiumBatchSignature = premiumBatchRows
 		.map((row) => `${row.key}:${row.hasWarning ? 1 : 0}${row.invalid ? 1 : 0}`)
@@ -2583,7 +2626,7 @@ export default function CaptureScreen() {
 									<View key={draft.key} style={styles.receiptItemRow}>
 										<Text style={styles.suggestionTitle}>{draft.description}</Text>
 										<Text style={styles.suggestionMeta}>
-											Rp {(draft.amount ?? 0).toLocaleString("id-ID")} · {draft.category} · {draft.date}
+											Rp {(draft.amount ?? 0).toLocaleString("id-ID")} · {getReceiptCategoryLabel(draft.category, language, categoryOptions, draft.categoryId)} · {draft.date}
 										</Text>
 									</View>
 								))}
@@ -2667,7 +2710,7 @@ export default function CaptureScreen() {
 						{premiumBatchActive ? (
 							<BatchReviewList
 								rows={premiumBatchRows}
-								saveBlocked={receiptDiscrepancyBlocked || !allDraftsValid(entryState.drafts, { wallets, categories: categoryOptions, canCreate })}
+								saveBlocked={receiptDiscrepancyBlocked || !allDraftsValid(entryState.drafts, { wallets, categories: categoryOptions, canCreate, requireReceiptCategoryId: true })}
 								count={summariseDrafts(entryState.drafts).count}
 								total={summariseDrafts(entryState.drafts).total}
 								canCreate={canCreate}
@@ -2707,9 +2750,7 @@ export default function CaptureScreen() {
 												name: wallet.name,
 												is_active: wallet.is_active,
 											}))}
-											categories={categoryOptions.map((category) => ({
-												name: category.name,
-											}))}
+											categories={categoryOptions}
 											canCreate={canCreate}
 											onOpenPicker={(kind) =>
 												setEntryPicker({ key: row.key, kind })
@@ -2723,16 +2764,15 @@ export default function CaptureScreen() {
 							/>
 						) : (
 						<TransactionReview
-							saveBlocked={premium && receiptDiscrepancyBlocked}
+							saveBlocked={(premium && receiptDiscrepancyBlocked) ||
+								(entryState.source === "image" && !allDraftsValid(entryState.drafts, { wallets, categories: categoryOptions, canCreate, requireReceiptCategoryId: true }))}
 							drafts={entryState.drafts}
 							wallets={wallets.map((wallet) => ({
 								id: wallet.id,
 								name: wallet.name,
 								is_active: wallet.is_active,
 							}))}
-							categories={categoryOptions.map((category) => ({
-								name: category.name,
-							}))}
+							categories={categoryOptions}
 							canCreate={canCreate}
 							onChange={(key, patch) => entryDispatch({ type: "draft-updated", key, patch })}
 							onAcknowledge={handleAcknowledge}
@@ -2838,11 +2878,7 @@ export default function CaptureScreen() {
 							description={successDescription}
 							amount={successAmount}
 							count={successCount}
-							category={
-								firstSavedTransaction?.category ??
-								successDrafts[0]?.category ??
-								null
-							}
+							category={successCategory}
 							onCaptureAnother={() => {
 								resetEntryFlow();
 								resetCapture(true);
@@ -2860,7 +2896,7 @@ export default function CaptureScreen() {
 							onClose={closeEntryPicker}
 							testID="entry-category-sheet"
 						>
-							{categoryOptions.map((category) => (
+							{pickerCategories.map(({ category, label }) => (
 								<Pressable
 									key={category.id}
 									testID={`entry-category-${category.id}`}
@@ -2868,12 +2904,15 @@ export default function CaptureScreen() {
 									style={styles.secondaryButton}
 									onPress={() => {
 										if (entryPicker) {
-											entryDispatch({ type: "draft-updated", key: entryPicker.key, patch: { category: category.name } });
+											entryDispatch({ type: "draft-updated", key: entryPicker.key, patch: { category: category.name, categoryId: category.id } });
 										}
 										closeEntryPicker();
 									}}
 								>
-									<Text style={styles.secondaryButtonText}>{category.name}</Text>
+									<Text style={styles.secondaryButtonText}>
+									{receiptPicker && pickerCategories.some((choice) => choice.category.id !== category.id && choice.label === label)
+										? `${label} · ${pickerCategoryQualifier(category)}` : label}
+								</Text>
 								</Pressable>
 							))}
 						</EntrySheet>

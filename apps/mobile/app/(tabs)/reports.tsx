@@ -257,6 +257,17 @@ type ReportCategoryRoot = {
 	subName: string | null;
 };
 
+/** Prefer an active equivalent even when an archived spelling is exact. */
+function findHistoricalCategoryByName(name: string, categories: Category[]): Category | undefined {
+	const normalized = normalizeCategoryName(name);
+	for (const archived of [false, true]) {
+		const candidates = categories.filter((category) => Boolean(category.is_archived) === archived);
+		const match = candidates.find((category) => normalizeCategoryName(category.name) === normalized)
+			?? candidates.find((category) => areCategoryNamesEquivalent(category.name, name));
+		if (match) return match;
+	}
+}
+
 /**
  * Kategori dua tingkat: sebuah transaksi boleh menunjuk induk atau sub, tapi
  * laporan selalu diagregasi ke INDUK. Fungsi ini hanya dipakai saat flag
@@ -276,15 +287,8 @@ function findReportCategory(
 	}
 	const name = (transaction.category || "").toString().trim();
 	if (!name) return null;
-	const normalized = normalizeCategoryName(name);
-	const exact = categoryList.find(
-		(category) => normalizeCategoryName(category.name) === normalized,
-	);
-	if (exact) return exact;
-	const equivalent = categoryList.find((category) =>
-		areCategoryNamesEquivalent(category.name, name),
-	);
-	if (equivalent) return equivalent;
+	const byName = findHistoricalCategoryByName(name, categoryList);
+	if (byName) return byName;
 	const parentId = transaction.categoryParentId ?? null;
 	if (parentId) {
 		const byParentId = categoryList.find((category) => category.id === parentId);
@@ -1344,7 +1348,7 @@ export default function ReportsScreen() {
 					);
 				}
 
-				const loadedCategories = await listCategories().catch(
+				const loadedCategories = await listCategories({ forHistory: true }).catch(
 					() => [] as Category[],
 				);
 				if (premium && cancelled) return;
@@ -1407,11 +1411,10 @@ export default function ReportsScreen() {
 								1,
 								Math.round((amount / totalExpense) * 100),
 							);
-							const categorySource = loadedCategories.find(
-								(category) => getCategoryCanonicalId(category.name) === key,
-							);
+							const categorySource = findHistoricalCategoryByName(group.sourceName, loadedCategories);
 							const categoryName = categorySource?.name ?? group.sourceName;
 							const categoryMeta = resolveCategoryVisual({
+								categoryId: categorySource?.id,
 								categoryName,
 								categories: loadedCategories,
 								mode: theme.mode,

@@ -143,7 +143,12 @@ jest.mock("../src/services/transaction-classifier", () => ({
 }));
 
 jest.mock("../src/services/categories", () => ({
-	listCategories: jest.fn<any, any[]>(async () => []),
+	// Receipt saves require an active category ID. Seed the built-ins these
+	// fixtures infer, just as a real account would have them.
+	listCategories: jest.fn<any, any[]>(async () => [
+		{ id: "cat-food", name: "Food & Beverage", is_default: true, type: "expense" },
+		{ id: "cat-other", name: "Other expenses", is_default: true, type: "expense" },
+	]),
 }));
 
 jest.mock("../src/services/wallets", () => ({
@@ -541,11 +546,12 @@ describe("capture receipt recording modes", () => {
 		await waitFor(() => expect(mockSaveEntry).toHaveBeenCalledTimes(1));
 
 		const payload = mockSaveEntry.mock.calls[0][0] as {
-			drafts: Array<{ amount: number }>;
+			drafts: Array<{ amount: number; categoryId?: string }>;
 			requestId: string;
 		};
 		// All drafts travel in the SAME request, with the same requestId.
 		expect(payload.drafts).toHaveLength(2);
+		expect(payload.drafts.map((draft) => draft.categoryId)).toEqual(["cat-food", "cat-food"]);
 		expect(payload.drafts.map((draft) => draft.amount)).toEqual([50000, 75000]);
 		expect(typeof payload.requestId).toBe("string");
 		expect(mockCreateTransaction).not.toHaveBeenCalled();

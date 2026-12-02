@@ -306,31 +306,13 @@ describe("budget envelope service query builders", () => {
 		expect(result[0].transaction_description).toBe("Fore Coffee");
 	});
 
-	it("syncs an expense transaction into the best matching envelope", async () => {
-		const calls: string[] = [];
-		const envelopeRows = [
-			{
-				id: "env-food",
-				user_id: "user-1",
-				name: "Makan",
-				parent_category_id: "cat-food",
-				limit_amount: 500000,
-				start_date: "2026-05-01",
-				end_date: "2026-05-31",
-				icon: null,
-				color: null,
-				notes: "kopi nasi ayam",
-				status: "active",
-				created_at: "2026-05-01T00:00:00Z",
-				updated_at: "2026-05-01T00:00:00Z",
-				category: { name: "Makan" },
-			},
-		];
+	function mockTransactionAllocationSync(envelopes: BudgetEnvelope[]) {
+		const envelopeRows = envelopes.map(({ parent_category_name, ...row }) => ({
+			...row,
+			category: parent_category_name ? { name: parent_category_name } : null,
+		}));
 		const deleteChain = {
-			eq: jest.fn((key: string, value: string) => {
-				calls.push(`delete-eq:${key}:${value}`);
-				return Promise.resolve({ error: null });
-			}),
+			eq: jest.fn(() => Promise.resolve({ error: null })),
 		};
 		const envelopeChain = {
 			select: jest.fn(() => envelopeChain),
@@ -340,38 +322,122 @@ describe("budget envelope service query builders", () => {
 		};
 		const allocationChain = {
 			delete: jest.fn(() => deleteChain),
-			upsert: jest.fn((value, options) => {
-				calls.push(`upsert:${JSON.stringify(value)}:${options.onConflict}`);
-				return Promise.resolve({ error: null });
-			}),
-			insert: jest.fn((value) => {
-				calls.push(`insert:${JSON.stringify(value)}`);
-				return Promise.resolve({ error: null });
-			}),
+			insert: jest.fn(() => Promise.resolve({ error: null })),
 		};
 		const supabase = {
 			from: jest.fn((table: string) =>
 				table === "budget_envelopes" ? envelopeChain : allocationChain,
 			),
 		};
+		return { supabase, deleteBy: deleteChain.eq, insert: allocationChain.insert };
+	}
+
+	const foodExpense = {
+		id: "tx-1",
+		transaction_type: "expense",
+		amount: 35000,
+		categoryName: "Food & Beverage",
+		description: "Beli kopi",
+		merchant: "Kopi Kenangan",
+		date: "2026-05-12",
+	};
+
+	it("charges only the explicitly linked custom category when labels are aliases", async () => {
+		const { supabase, deleteBy, insert } = mockTransactionAllocationSync([
+			envelope({ id: "env-food", parent_category_name: "Makan & Minum" }),
+			envelope({
+				id: "env-custom",
+				parent_category_id: "cat-custom",
+				parent_category_name: "Food & Beverage",
+			}),
+		]);
+		const transaction = { ...foodExpense, categoryId: "cat-custom" };
+
+		await syncEnvelopeAllocationForTransaction(supabase as never, transaction, "user-1");
+
+		expect(deleteBy).toHaveBeenCalledWith("transaction_id", "tx-1");
+		expect(insert).toHaveBeenCalledTimes(1);
+		expect(insert).toHaveBeenCalledWith([
+			{
+				transaction_id: "tx-1",
+				envelope_id: "env-custom",
+				amount: 35000,
+				confidence: 0.98,
+				needs_review: false,
+			},
+		]);
+	});
+
+	it("falls back only to a literal unlinked envelope when no category ID matches", async () => {
+		const { supabase, insert } = mockTransactionAllocationSync([
+			envelope({
+				id: "env-other-link",
+				parent_category_name: foodExpense.categoryName,
+			}),
+			envelope({
+				id: "env-unlinked-alias",
+				name: "Makan & Minum",
+				parent_category_id: null,
+				parent_category_name: null,
+			}),
+			envelope({
+				id: "env-unlinked-literal",
+				name: foodExpense.categoryName,
+				parent_category_id: null,
+				parent_category_name: null,
+			}),
+		]);
 
 		await syncEnvelopeAllocationForTransaction(
 			supabase as never,
-			{
-				id: "tx-1",
-				transaction_type: "expense",
-				amount: 35000,
-				categoryName: "Makan",
-				description: "Beli kopi",
-				merchant: "Kopi Kenangan",
-				date: "2026-05-12",
-			},
+			{ ...foodExpense, categoryId: "cat-custom" },
 			"user-1",
 		);
 
-		expect(calls).toContain("delete-eq:transaction_id:tx-1");
-		expect(calls.some((call) => call.includes('"envelope_id":"env-food"'))).toBe(true);
-		expect(calls.some((call) => call.includes('"amount":35000'))).toBe(true);
+		expect(insert).toHaveBeenCalledWith([
+			expect.objectContaining({ envelope_id: "env-unlinked-literal" }),
+		]);
+	});
+
+	it("keeps canonical alias matching for an unlinked envelope when the category ID is omitted", async () => {
+		const { supabase, insert } = mockTransactionAllocationSync([
+			envelope({
+				id: "env-legacy",
+				name: "Makan & Minum",
+				parent_category_id: null,
+				parent_category_name: null,
+			}),
+		]);
+
+		await syncEnvelopeAllocationForTransaction(supabase as never, foodExpense, "user-1");
+
+		expect(insert).toHaveBeenCalledWith([
+			expect.objectContaining({ envelope_id: "env-legacy", amount: 35000 }),
+		]);
+	});
+
+	it("keeps all exact ID matches without also charging a literal unlinked duplicate", async () => {
+		const { supabase, insert } = mockTransactionAllocationSync([
+			envelope({ id: "env-linked-1" }),
+			envelope({ id: "env-linked-2" }),
+			envelope({
+				id: "env-unlinked",
+				name: foodExpense.categoryName,
+				parent_category_id: null,
+				parent_category_name: null,
+			}),
+		]);
+
+		await syncEnvelopeAllocationForTransaction(
+			supabase as never,
+			{ ...foodExpense, categoryId: "cat-food" },
+			"user-1",
+		);
+
+		expect(insert).toHaveBeenCalledWith([
+			expect.objectContaining({ envelope_id: "env-linked-1" }),
+			expect.objectContaining({ envelope_id: "env-linked-2" }),
+		]);
 	});
 
 	it("backfills existing matching transactions when a budget envelope is created later", async () => {

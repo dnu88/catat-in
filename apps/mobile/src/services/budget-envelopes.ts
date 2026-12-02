@@ -66,6 +66,7 @@ export type EnvelopeTransactionCandidate = {
 
 export type EnvelopeAllocationSyncTransaction = EnvelopeTransactionCandidate & {
 	id: string;
+	categoryId?: string | null;
 	transaction_type?: string | null;
 	type?: string | null;
 	date?: string | null;
@@ -239,6 +240,27 @@ function envelopeMatchesTransactionCategory(
 	}
 
 	return false;
+}
+
+function findAutoAllocationEnvelopes(
+	{ categoryId, categoryName }: EnvelopeAllocationSyncTransaction,
+	envelopes: BudgetEnvelope[],
+): BudgetEnvelope[] {
+	if (categoryId == null) {
+		return envelopes.filter((envelope) =>
+			envelopeMatchesTransactionCategory(categoryName, envelope),
+		);
+	}
+
+	const linked = envelopes.filter((envelope) => envelope.parent_category_id === categoryId);
+	if (linked.length > 0) return linked;
+
+	// Unlinked legacy envelopes can match by name, but aliases can represent a different category.
+	const name = normalize(categoryName);
+	if (!name) return [];
+	return envelopes.filter(
+		(envelope) => envelope.parent_category_id == null && normalize(envelope.name) === name,
+	);
 }
 
 function scoreEnvelopeForTransaction(
@@ -649,26 +671,18 @@ export async function syncEnvelopeAllocationForTransaction(
 			toDateKey(envelope.end_date) >= transactionDate,
 	);
 
-	const allocations = envelopes
-		.filter((envelope) =>
-			envelopeMatchesTransactionCategory(transaction.categoryName, envelope),
-		)
-		.map((envelope) => ({
-			envelope,
-			confidence: 0.98,
-			needs_review: false,
-		}));
+	const matchingEnvelopes = findAutoAllocationEnvelopes(transaction, envelopes);
 
 	await deleteEnvelopeAllocationsForTransaction(supabase, transaction.id);
 
-	if (allocations.length === 0) return;
+	if (matchingEnvelopes.length === 0) return;
 
-	const rows = allocations.map((match) => ({
+	const rows = matchingEnvelopes.map((envelope) => ({
 		transaction_id: transaction.id,
-		envelope_id: match.envelope.id,
+		envelope_id: envelope.id,
 		amount,
-		confidence: match.confidence,
-		needs_review: match.needs_review,
+		confidence: 0.98,
+		needs_review: false,
 	}));
 
 	// Delete-first + insert avoids noisy browser 400s on live databases that do not

@@ -682,6 +682,29 @@ describe("ReportsScreen visual parity", () => {
 		expect(screen.getByTestId("reports-category-sub-general-list")).toHaveTextContent(/Nasi padang/);
 	});
 
+	it.each([false, true])("groups name-only history under the active category if present (%s), otherwise under the archived parent", async (active) => {
+		(globalThis as { __KASWISE_FEATURE_FLAGS__?: unknown }).__KASWISE_FEATURE_FLAGS__ = { categoryHierarchy: true };
+		mockCategories = [
+			{ id: "old-parent", name: "Transportasi", type: "expense", is_archived: true },
+			{ id: "old-child", name: "Olahraga", type: "expense", parent_id: "old-parent", is_archived: true },
+			...(active ? [
+				{ id: "active-parent", name: "Kesehatan", type: "expense" },
+				{ id: "active-child", name: "Sport", type: "expense", parent_id: "active-parent" },
+			] : []),
+		];
+		mockTransactions = [
+			{ amount: 125000, transaction_type: "expense", category: "Olahraga", date: "2026-07-10", description: "Test item", merchant: "Test shop" },
+		];
+		renderReports();
+		fireEvent.press(screen.getByText("Kategori"));
+		const root = await screen.findByTestId(`reports-category-row-${active ? "health" : "transport"}`);
+		expect(root).toHaveTextContent(/Rp 125\.000/);
+		fireEvent.press(root);
+		await screen.findByTestId("reports-category-detail-modal");
+		expect(screen.getByTestId(`reports-category-sub-row-${active ? "active-child" : "old-child"}`))
+			.toHaveTextContent(/Rp 125\.000/);
+	});
+
 	it("flag categoryHierarchy OFF: sub tetap kategori terpisah dan modal tanpa rincian sub", async () => {
 		mockCategories = [
 			{

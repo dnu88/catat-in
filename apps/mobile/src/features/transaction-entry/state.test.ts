@@ -91,6 +91,15 @@ describe("stale request guards", () => {
 });
 
 describe("draft editing", () => {
+	test("retains an explicit selection on unrelated edits and clears it on a category or type change", () => {
+		const state = readyForReview([draft("a", { categoryId: "selected" })]);
+		const edit = (patch: Partial<TransactionDraft>) => entryReducer(state, { type: "draft-updated", key: "a", patch }).drafts[0];
+		expect(edit({ amount: 12500 }).categoryId).toBe("selected");
+		expect(edit({ category: "Transportasi" }).categoryId).toBeUndefined();
+		expect(edit({ transactionType: "income" }).categoryId).toBeUndefined();
+		expect(edit({ category: "Transportasi", categoryId: "replacement" }).categoryId).toBe("replacement");
+	});
+
 	test("editing one draft leaves the others untouched", () => {
 		const state = readyForReview([draft("a"), draft("b", { amount: 12000 })]);
 		const next = entryReducer(state, {

@@ -1,7 +1,7 @@
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId } from './currentUser';
 import {
-  getCategoryCanonicalId,
+  getCategoryDefinitionByName,
   getDefaultCategoryCreates,
   getMissingDefaultCategoryCreates,
 } from './category-taxonomy';
@@ -130,7 +130,7 @@ async function insertDefaultCategories(categoriesToInsert = defaultCategories): 
 }
 
 /**
- * Satu kategori kanonik = satu baris di UI.
+ * One built-in root per taxonomy identity, but one row per custom identity.
  *
  * Riwayat: seed lama menulis label Indonesia ("Kartu Kredit") sementara seed
  * baru menulis label Inggris ("Credit Card"), jadi satu user bisa punya dua
@@ -138,29 +138,27 @@ async function insertDefaultCategories(categoriesToInsert = defaultCategories): 
  * "Kelola budget" menampilkan dua entri identik. Dedup di sini menyembunyikan
  * baris kedua (data tetap utuh; skrip repair terpisah merapikannya).
  *
- * Preferensi: default lebih dulu, lalu baris terlama supaya transaksi lama
- * tetap menunjuk baris yang ditampilkan.
+ * Dropdown/picker only needs the oldest explicitly marked default root for
+ * each canonical identity. Preserve unmarked rows and subcategories by ID.
  */
 export function dedupeCategoriesByCanonicalId(categories: Category[]): Category[] {
   const chosen = new Map<string, Category>();
   for (const category of categories) {
-    const key = getCategoryCanonicalId(category.name) ?? category.name.toLowerCase();
+    if (category.is_archived) continue;
+    const definition = getCategoryDefinitionByName(category.name);
+    // Translated labels alone do not prove that a row is a duplicate seed.
+    const key = !category.parent_id && definition && category.is_default === true
+      ? `default:${category.user_id}:${category.type ?? definition.type}:${definition.id}`
+      : `row:${category.id}`;
     const current = chosen.get(key);
-    if (!current) {
+    if (!current || (category.created_at ?? '') < (current.created_at ?? '')) {
       chosen.set(key, category);
-      continue;
     }
-    const candidateRank = [category.is_default ? 0 : 1, category.created_at ?? ''] as const;
-    const currentRank = [current.is_default ? 0 : 1, current.created_at ?? ''] as const;
-    const candidateWins =
-      candidateRank[0] < currentRank[0] ||
-      (candidateRank[0] === currentRank[0] && candidateRank[1] < currentRank[1]);
-    if (candidateWins) chosen.set(key, category);
   }
   return Array.from(chosen.values());
 }
 
-export async function listCategories(): Promise<Category[]> {
+export async function listCategories(options?: { forHistory: boolean }): Promise<Category[]> {
   let response = await supabase
     .from('categories')
     .select('*')
@@ -176,21 +174,22 @@ export async function listCategories(): Promise<Category[]> {
   if (response.error) throw response.error;
 
   const categories = (response.data ?? []).map(normalizeCategory);
+  const visible = (rows: Category[]) => options?.forHistory ? rows : dedupeCategoriesByCanonicalId(rows);
   if (categories.length > 0) {
     const defaultNames = categories
       .filter((category) => category.is_default === true)
       .map((category) => category.name);
-    if (defaultNames.length === 0) return dedupeCategoriesByCanonicalId(categories);
+    if (defaultNames.length === 0) return visible(categories);
 
     const missingDefaults = getMissingDefaultCategoryCreates(defaultNames);
-    if (missingDefaults.length === 0) return dedupeCategoriesByCanonicalId(categories);
+    if (missingDefaults.length === 0) return visible(categories);
     const inserted = await insertDefaultCategories(missingDefaults);
-    return dedupeCategoriesByCanonicalId([...categories, ...inserted]).sort((left, right) =>
+    return visible([...categories, ...inserted]).sort((left, right) =>
       left.name.localeCompare(right.name),
     );
   }
 
-  return dedupeCategoriesByCanonicalId(await insertDefaultCategories());
+  return visible(await insertDefaultCategories());
 }
 
 export async function updateCategory(id: string, updates: Partial<CategoryCreate>): Promise<Category> {

@@ -4,6 +4,7 @@ import { getCurrentUserId } from "./currentUser";
 import { syncEnvelopeAllocationForTransaction } from "./budget-envelopes";
 import {
 	canSaveDraft,
+	resolveDraftCategory,
 	validateDraft,
 	type CategoryOption,
 	type DraftFieldErrors,
@@ -18,7 +19,6 @@ import {
 } from "./finance-context-query";
 import { normalizeTransaction, type Transaction } from "./transactions";
 import { featureFlags } from "../config/features";
-import { areCategoryNamesEquivalent } from "./category-taxonomy";
 
 /**
  * Atomic, idempotent persistence for a reviewed transaction-entry batch.
@@ -47,8 +47,8 @@ export type SaveEntryInput = {
 	wallets?: WalletOption[];
 	categories?: CategoryOption[];
 	/**
-	 * Saklar rilis 27 Nov: disiplin kategori aktif untuk user ini — payload
-	 * menyertakan category_id hanya bila true (allowlist per user).
+	 * Allowlisted alias matching for non-receipt AI drafts. Explicit selections
+	 * and verified receipt identities are independent of this flag.
 	 */
 	categoryDiscipline?: boolean;
 	/**
@@ -133,6 +133,7 @@ function buildValidationContext(input: SaveEntryInput): DraftValidationContext {
 		categories: input.categories ?? [],
 		canCreate: input.context.canCreate,
 		allowMissingWallet: false,
+		requireReceiptCategoryId: true,
 	};
 }
 
@@ -159,15 +160,8 @@ function buildDraftPayload(
 		is_verified: autoConfirmed === true,
 		confidence: draft.confidence,
 	};
-	// P2 category discipline: tulis category_id dari daftar kategori yang
-	// dibawa caller (id/en ekuivalen). RPC juga resolve dari nama bila kosong.
-	if ((categoryDiscipline ?? featureFlags.categoryAiDiscipline) &&
-		draft.category.trim()) {
-		const category = categories?.find((option) =>
-			Boolean(option.id) && areCategoryNamesEquivalent(option.name, draft.category),
-		);
-		if (category?.id) payload.category_id = category.id;
-	}
+	const category = resolveDraftCategory(draft, categories ?? [], categoryDiscipline ?? featureFlags.categoryAiDiscipline);
+	if (category?.id) payload.category_id = category.id;
 	return payload;
 }
 
@@ -215,6 +209,13 @@ function classifyError(error: unknown): EntryPersistenceErrorKind {
 		return "permission";
 	}
 
+	// A receipt category became invalid while the save was in flight. This is a
+	// known, deterministic failure: the RPC rolled back, so retry is safe after
+	// the user selects another category.
+	if (message.includes("entry_invalid_receipt_category")) {
+		return "validation";
+	}
+
 	// Transport-level failures (fetch throws, not a PostgREST error object).
 	if (
 		name === "AbortError" ||
@@ -247,6 +248,7 @@ function toBudgetSyncTransaction(transaction: Transaction) {
 		description: transaction.description,
 		merchant: transaction.merchant,
 		categoryName: transaction.category,
+		...(transaction.category_id ? { categoryId: transaction.category_id } : {}),
 		date: transaction.date,
 		tanggal: transaction.tanggal,
 		created_at: transaction.created_at,

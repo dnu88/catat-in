@@ -3,8 +3,11 @@ import { Alert, Platform } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { analyzeReceiptImage, uploadReceiptImage, type ReceiptExtraction } from "../src/services/receipt-intake";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native";
 import { classifyTransactionTextBatch } from "../src/services/transaction-classifier";
+import { listCategories } from "../src/services/categories";
+import { featureFlags } from "../src/config/features";
+import * as merchantRules from "../src/services/merchant-rules";
 import { EntryPersistenceError, saveEntry, reconcileEntry } from "../src/services/transaction-entry-persistence";
 
 import CaptureScreen from "../app/(tabs)/capture";
@@ -160,7 +163,7 @@ const mockSupabaseClient = {
 	rpc: jest.fn<any, any[]>(),
 };
 jest.mock("../src/lib/supabase", () => ({
-	supabase: mockSupabaseClient,
+	get supabase() { return mockSupabaseClient; },
 	useSupabase: () => ({ supabase: mockSupabaseClient }),
 }));
 
@@ -465,6 +468,118 @@ describe("Capture receipt scan progress on web", () => {
 		}
 	});
 
+	it.each([
+		["en", "Kebutuhan Rumah & Pribadi", "Household & Personal Care"],
+		["id", "Household & Personal Care", "Kebutuhan Rumah & Pribadi"],
+	])("renders receipt categories in %s when OCR returns %s", async (language, category, expected) => {
+		const getItem = jest.mocked(AsyncStorage.getItem);
+		const previous = getItem.getMockImplementation()!;
+		getItem.mockImplementation(async (key) => key === "kaswise:language-preference" ? language : null);
+		try {
+			analyze.mockResolvedValueOnce({ ...extraction, category });
+			renderCapture();
+			await selectPhoto();
+			const preview = await screen.findByTestId("capture-receipt-preview");
+			expect(within(preview).getByText(new RegExp(` · ${expected} · `))).toBeTruthy();
+			const field = within(screen.getByTestId("transaction-review")).getByTestId(/^draft-.*-category$/);
+			expect(within(field).getByText(expected)).toBeTruthy();
+		} finally {
+			getItem.mockImplementation(previous);
+		}
+	});
+
+	it("keeps a custom alias in the receipt picker, preview and review", async () => {
+		const getItem = jest.mocked(AsyncStorage.getItem);
+		const previous = getItem.getMockImplementation()!;
+		const categories = jest.mocked(listCategories);
+		const previousCategories = categories.getMockImplementation()!;
+		getItem.mockImplementation(async (key) => key === "kaswise:language-preference" ? "en" : null);
+		const actual = jest.requireActual<typeof import("../src/services/categories")>("../src/services/categories");
+		categories.mockResolvedValue(actual.dedupeCategoriesByCanonicalId([
+			{ id: "builtin", name: "Personal Shopping", is_default: true },
+			{ id: "custom", name: "Tokopedia", is_default: false },
+		] as Awaited<ReturnType<typeof listCategories>>));
+		try {
+			analyze.mockResolvedValueOnce(extraction);
+			renderCapture();
+			await selectPhoto();
+			const field = await screen.findByTestId(/^draft-.*-category$/);
+			fireEvent.press(field);
+			const option = await screen.findByTestId("entry-category-custom");
+			expect(within(option).getByText("Tokopedia")).toBeTruthy();
+			expect(within(screen.getByTestId("entry-category-builtin")).getByText("Personal Shopping")).toBeTruthy();
+			fireEvent.press(option);
+			expect(within(screen.getByTestId("capture-receipt-preview")).getByText(/ · Tokopedia · /)).toBeTruthy();
+			expect(within(screen.getByTestId(/^draft-.*-category$/)).getByText("Tokopedia")).toBeTruthy();
+		} finally {
+			getItem.mockImplementation(previous);
+			categories.mockImplementation(previousCategories);
+		}
+	});
+
+	it.each(["en", "id"])("keeps and learns the exact selected receipt identity across a retry in %s", async (language) => {
+		const categories = jest.mocked(listCategories);
+		const previousCategories = categories.getMockImplementation()!;
+		const discipline = jest.mocked(featureFlags.isCategoryAiDisciplineUser);
+		const learn = jest.spyOn(merchantRules, "upsertMerchantRule").mockResolvedValue();
+		const save = jest.mocked(saveEntry);
+		const getItem = jest.mocked(AsyncStorage.getItem);
+		const previous = getItem.getMockImplementation()!;
+		const actual = jest.requireActual<typeof import("../src/services/categories")>("../src/services/categories");
+		const rows = [
+			{ id: "custom", name: "Belanja Pribadi", type: "expense", is_default: false },
+			{ id: "builtin", name: "Personal Shopping", type: "expense", is_default: true, parent_id: "parent" },
+			{ id: "parent", name: "Household & Personal Care", type: "expense", is_default: true },
+			{ id: "archived", name: "Belanja Pribadi", type: "expense", is_archived: true },
+			{ id: "income", name: "Belanja Pribadi", type: "income" },
+		] as Awaited<ReturnType<typeof listCategories>>;
+		categories.mockResolvedValue(actual.dedupeCategoriesByCanonicalId(rows));
+		discipline.mockReturnValue(true);
+		getItem.mockImplementation(async (key) => key === "kaswise:language-preference" ? language : null);
+		save.mockRejectedValueOnce(new EntryPersistenceError("validation", "Please retry"))
+			.mockResolvedValueOnce({ transactions: [], budgetSyncWarning: false });
+		try {
+			analyze.mockResolvedValueOnce({ ...extraction, category: "Personal Shopping" });
+			renderCapture();
+			await selectPhoto();
+			const field = await screen.findByTestId(/^draft-.*-category$/);
+			expect(within(field).getByText(language === "en" ? "Personal Shopping" : "Belanja Pribadi")).toBeTruthy();
+			fireEvent.press(field);
+			expect(screen.queryByTestId("entry-category-archived")).toBeNull();
+			expect(screen.queryByTestId("entry-category-income")).toBeNull();
+			if (language === "id") {
+				expect(screen.getByText("Belanja Pribadi · Kustom")).toBeTruthy();
+				expect(screen.getByText("Belanja Pribadi · Kebutuhan Rumah & Pribadi")).toBeTruthy();
+			}
+			fireEvent.press(await screen.findByTestId("entry-category-custom"));
+			expect(within(screen.getByTestId(/^draft-.*-category$/)).getByText("Belanja Pribadi")).toBeTruthy();
+			const saveButton = screen.getByTestId("review-save");
+			await act(async () => fireEvent.press(saveButton));
+			fireEvent.press(await screen.findByTestId("capture-entry-retry"));
+			const retryButton = await screen.findByTestId("review-save");
+			expect(retryButton).not.toBeDisabled();
+			await act(async () => fireEvent.press(retryButton));
+			await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+			await waitFor(() => expect(learn).toHaveBeenCalledWith(expect.anything(), "user-1", null, "Kedai", "Belanja Pribadi", "custom"));
+			const [first, retry] = save.mock.calls.map(([input]) => input);
+			expect(first.drafts[0]).toMatchObject({ category: "Belanja Pribadi", categoryId: "custom" });
+			expect(retry.drafts[0]).toMatchObject({ category: "Belanja Pribadi", categoryId: "custom" });
+			expect(first.categories).toEqual(expect.arrayContaining([
+				expect.objectContaining({ id: "builtin", parent_id: "parent", is_default: true }),
+				expect.objectContaining({ id: "custom", is_default: false }),
+			]));
+			expect(retry.requestId).toBe(first.requestId);
+			expect(retry.fingerprint).toBe(first.fingerprint);
+			expect(within(await screen.findByTestId("capture-entry-success")).getByText(/: Belanja Pribadi$/)).toBeTruthy();
+		} finally {
+			categories.mockImplementation(previousCategories);
+			discipline.mockReturnValue(false);
+			getItem.mockImplementation(previous);
+			learn.mockRestore();
+			save.mockReset();
+		}
+	});
+
 	it("retries the same failed photo in simple mode without reopening the picker", async () => {
 		mockTransactionEntryV2 = false;
 		analyze.mockRejectedValueOnce(new Error("Retry scan")).mockReturnValue(new Promise(() => {}));
@@ -694,7 +809,7 @@ describe("Capture premium presentation gate", () => {
 		expect(screen.getByTestId("capture-composer-context")).toBeTruthy();
 		expect(screen.getByTestId("finance-context-switcher")).toBeTruthy();
 		// Wallets are loaded in this fixture, so the control is ready-state.
-		expect(screen.getByTestId("capture-composer-wallet")).toBeTruthy();
+		expect(await screen.findByTestId("capture-composer-wallet")).toBeTruthy();
 	});
 
 	it("offers wallet creation when the active context has no wallet", async () => {

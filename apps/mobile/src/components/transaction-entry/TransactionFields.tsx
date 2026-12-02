@@ -14,6 +14,7 @@ import type {
 	WalletOption,
 } from "../../features/transaction-entry/draft";
 import type { TransactionType } from "../../services/transactions";
+import { getReceiptCategoryLabel } from "../../services/category-taxonomy";
 import { useI18n } from "../../i18n/i18n-context";
 import { financeEditorial as fe } from "../../theme/finance-editorial";
 import { entryCopy, fieldErrorLabel, formatDraftDate } from "./copy";
@@ -226,7 +227,9 @@ export function TransactionFields({
 			{!isTransfer
 				? renderRow({
 						label: copy.categoryLabel,
-						value: draft.category,
+						value: draft.source === "image"
+							? getReceiptCategoryLabel(draft.category, language, categories, draft.categoryId)
+							: draft.category,
 						selected: Boolean(draft.category?.trim()),
 						onPress: () => openPicker("category"),
 						error: categoryError,

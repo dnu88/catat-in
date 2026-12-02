@@ -225,6 +225,66 @@ export function getLocalizedCategoryName(
   return getCategoryDefinitionByName(value)?.labels[language] ?? value ?? '';
 }
 
+export type CategoryIdentityRow = {
+  id?: string;
+  name: string;
+  type?: string | null;
+  parent_id?: string | null;
+  is_default?: boolean;
+  is_archived?: boolean;
+};
+
+export function sameCategoryLabel(left: string, right: string) {
+  return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
+export function isOfficialCategoryLabel(value: string) {
+  const definition = getCategoryDefinitionByName(value);
+  return Boolean(definition && Object.values(definition.labels).some((label) => sameCategoryLabel(label, value)));
+}
+
+export function isBuiltInCategoryRow(row: CategoryIdentityRow) {
+  // The hierarchy migration reparents built-ins without changing is_default.
+  return row.is_default === true || (!row.parent_id &&
+    row.is_default === undefined && isOfficialCategoryLabel(row.name));
+}
+
+export function isCategoryAvailable(row: CategoryIdentityRow, type: string) {
+  // Historic built-ins can predate `type`; the taxonomy still defines their type.
+  const rowType = row.type ?? (isBuiltInCategoryRow(row) ? getCategoryDefinitionByName(row.name)?.type : null);
+  return !row.is_archived && (!rowType || rowType === type);
+}
+
+function uniqueCategory<T>(rows: readonly T[]): T | undefined {
+  return rows.length === 1 ? rows[0] : undefined;
+}
+
+export function findBuiltInCategory<T extends CategoryIdentityRow>(rows: readonly T[], name: string): T | undefined {
+  const matches = rows.filter((row) => isBuiltInCategoryRow(row) && areCategoryNamesEquivalent(row.name, name));
+  const defaults = matches.filter((row) => row.is_default === true);
+  return uniqueCategory(defaults.length ? defaults : matches);
+}
+
+/** Official OCR labels refer to the taxonomy; custom OCR results match literally. */
+export function resolveReceiptCategory<T extends CategoryIdentityRow>(rows: readonly T[], value: string): T | undefined {
+  if (!isOfficialCategoryLabel(value)) {
+    const exact = rows.filter((row) => sameCategoryLabel(row.name, value));
+    if (exact.length) return uniqueCategory(exact);
+  }
+  return findBuiltInCategory(rows, value);
+}
+
+export function getReceiptCategoryLabel(
+  value: string,
+  language: AppLanguage,
+  categories: readonly CategoryIdentityRow[],
+  categoryId?: string | null,
+) {
+  const category = categoryId ? categories.find((row) => row.id === categoryId && !row.is_archived) : undefined;
+  if (categoryId && (!category || !isBuiltInCategoryRow(category))) return category?.name ?? value;
+  return getLocalizedCategoryName(category?.name ?? value, language);
+}
+
 export function getLocalizedCategoryHelper(
   value: string | null | undefined,
   language: AppLanguage,

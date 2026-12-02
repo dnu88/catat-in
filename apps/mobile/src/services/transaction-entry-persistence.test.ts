@@ -73,6 +73,56 @@ beforeEach(() => {
 });
 
 describe("saveEntry RPC arguments", () => {
+	test("persists the selected ID instead of another category with the same label, then syncs the saved ID", async () => {
+		(supabase.rpc as jest.Mock).mockResolvedValueOnce({ data: [{ ...insertedRow, category_id: "selected" }], error: null });
+		await saveEntry({
+			requestId: "req-receipt", fingerprint: "fp-receipt", context: personalContext, wallets,
+			drafts: [draft({ source: "image", categoryId: "selected" })],
+			categories: [
+				{ id: "builtin", name: "Makan & Minum", type: "expense", is_default: true },
+				{ id: "selected", name: "Makan & Minum", type: "expense", parent_id: "another-parent" },
+			],
+			categoryDiscipline: false,
+		});
+		expect(supabase.rpc).toHaveBeenCalledWith("create_transaction_entry_v2", expect.objectContaining({
+			p_drafts: [expect.objectContaining({ category: "Makan & Minum", category_id: "selected" })],
+		}));
+		expect(syncEnvelopeAllocationForTransaction).toHaveBeenCalledWith(supabase,
+			expect.objectContaining({ categoryId: "selected" }), "user-1", { type: "personal" });
+	});
+
+	test.each(["missing", "archived", "wrong type", "archived without ID"])("does not fall back to an unsafe receipt category: %s", async (reason) => {
+		await expect(saveEntry({
+			requestId: "req-receipt", fingerprint: "fp-receipt", context: personalContext, wallets,
+			drafts: [draft({ source: "image", categoryId: reason === "archived without ID" ? undefined : "selected" })],
+			categories: [
+				...(reason === "archived without ID" ? [] : [{ id: "other", name: "Makan & Minum", is_default: true }]),
+				...(reason === "missing" ? [] : [{ id: "selected", name: "Makan & Minum", is_default: true,
+					is_archived: reason.startsWith("archived"), type: reason === "wrong type" ? "income" : "expense" }]),
+			],
+		})).rejects.toMatchObject({ kind: "validation", fields: { d1: { category: "UNKNOWN_CATEGORY" } } });
+		expect(supabase.rpc).not.toHaveBeenCalled();
+	});
+
+	test.each([true, false])("saves the exact custom receipt category when discipline=%s", async (categoryDiscipline) => {
+		await saveEntry({
+			requestId: "req-receipt",
+			fingerprint: "fp-receipt",
+			context: personalContext,
+			drafts: [draft({ source: "image", category: "Tokopedia" })],
+			wallets,
+			categories: [
+				{ id: "built-in", name: "Personal Shopping", is_default: true },
+				{ id: "custom", name: "Tokopedia", is_default: false },
+			],
+			categoryDiscipline,
+		});
+		expect(supabase.rpc).toHaveBeenCalledTimes(1);
+		expect(supabase.rpc).toHaveBeenCalledWith("create_transaction_entry_v2", expect.objectContaining({
+			p_drafts: [expect.objectContaining({ category: "Tokopedia", category_id: "custom" })],
+		}));
+	});
+
 	test("calls create_transaction_entry_v2 with exact params for a personal save", async () => {
 		const result = await saveEntry({
 			requestId: "req-personal",
