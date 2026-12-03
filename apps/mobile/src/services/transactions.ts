@@ -26,6 +26,7 @@ export interface TransactionCreate {
 	transaction_type: TransactionType;
 	amount: number;
 	category: string;
+	category_id?: string | null;
 	description: string;
 	merchant?: string | null;
 	date?: string | null; // ISO date YYYY-MM-DD
@@ -113,6 +114,7 @@ function buildInsertPayload(tx: TransactionCreate, userId: string) {
 	};
 
 	if (tx.target_wallet_id != null) payload.target_wallet_id = tx.target_wallet_id;
+	if (tx.category_id != null) payload.category_id = tx.category_id;
 	if (tx.merchant != null) payload.merchant = tx.merchant;
 	if (tx.date != null) payload.tanggal = tx.date;
 	if (tx.payment_method != null) payload.payment_method = tx.payment_method;
@@ -140,6 +142,7 @@ function buildUpdatePayload(updates: Partial<TransactionCreate>) {
 	if ("transaction_type" in updates) payload.type = updates.transaction_type;
 	if ("amount" in updates) payload.nominal = updates.amount;
 	if ("category" in updates) payload.kategori = updates.category;
+	if (updates.category_id !== undefined) payload.category_id = updates.category_id;
 	if ("description" in updates) payload.catatan = updates.description;
 	// Legacy production rows store the visible description in `catatan`.
 	// Only let note write that column for old call sites that do not also send
@@ -179,11 +182,13 @@ async function syncBudgetAllocationSafely(
 			supabase,
 			{
 				id: transaction.id,
+				ownerId: transaction.user_id,
 				transaction_type: transaction.transaction_type,
 				type: transaction.type,
 				amount: transaction.amount,
 				description: transaction.description,
 				merchant: transaction.merchant,
+				categoryId: transaction.category_id,
 				categoryName: transaction.category,
 				date: transaction.date,
 				tanggal: transaction.tanggal,
@@ -296,10 +301,15 @@ export async function updateTransaction(
 	if (!canUpdateInContext(context, previous, userId))
 		throw new Error("Akses lihat saja");
 
-	const payload = {
+	const payload: Record<string, unknown> = {
 		...buildUpdatePayload(updates),
 		...buildFinanceUpdateAudit(userId),
 	};
+	if (updates.category_id === undefined && previous.category_id != null &&
+		updates.category !== undefined && updates.category !== previous.category) {
+		// A text-only recategorization must not keep pointing at the old category row.
+		payload.category_id = null;
+	}
 
 	const { data, error } = await supabase
 		.from("transactions")
