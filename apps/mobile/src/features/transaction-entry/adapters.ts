@@ -1,4 +1,12 @@
-import { getCategoryCanonicalId } from "../../services/category-taxonomy";
+import {
+	findBuiltInCategory,
+	getCategoryCanonicalId,
+	isCategoryAvailable,
+	isOfficialCategoryLabel,
+	resolveReceiptCategory,
+	sameCategoryLabel,
+	type CategoryIdentityRow,
+} from "../../services/category-taxonomy";
 import { featureFlags } from "../../config/features";
 import { categorizeReceiptItem } from "../../services/receipt-item-categorizer";
 import {
@@ -40,10 +48,7 @@ const GENERIC_CATEGORY_ID = "other_expenses";
 const DISCIPLINE_OTHER_NAMES = ["Lainnya", "Other", "Other expenses"];
 
 /** Minimal user-category shape passed in by the capture screen. */
-export type DisciplineUserCategory = {
-	name: string;
-	type?: string | null;
-};
+export type DisciplineUserCategory = CategoryIdentityRow;
 
 /** Two distinct probe dates used to detect whether a date string parsed. */
 const DATE_PROBE_A = new Date(2001, 0, 1);
@@ -77,7 +82,7 @@ function usableDisciplineCategories(
 	categories: DisciplineUserCategory[] | null | undefined,
 ): DisciplineUserCategory[] {
 	return (categories ?? []).filter(
-		(category) => typeof category?.name === "string" && category.name.trim(),
+		(category) => !category?.is_archived && typeof category?.name === "string" && category.name.trim(),
 	);
 }
 
@@ -120,10 +125,16 @@ function disciplineCategory(
 
 	const userByCanonical = new Map<string, string>();
 	for (const category of userCategories) {
-		const canonical = getCategoryCanonicalId(category.name);
-		if (canonical && !userByCanonical.has(canonical)) {
-			userByCanonical.set(canonical, category.name.trim());
-		}
+	  const canonical = getCategoryCanonicalId(category.name);
+	  if (canonical && !userByCanonical.has(canonical)) {
+	    userByCanonical.set(canonical, category.name.trim());
+	  }
+	  // Also index by normalized custom name so a custom category name is found
+	  // when it is not an official label.
+	  const customKey = (category.name ?? '').trim().toLowerCase();
+	  if (customKey && !userByCanonical.has(customKey)) {
+	    userByCanonical.set(customKey, category.name.trim());
+	  }
 	}
 	const otherName = disciplineOtherName(userCategories);
 
@@ -131,25 +142,51 @@ function disciplineCategory(
 	const rawSuggestion = (aiSuggestion ?? "").trim();
 	// The backend already decided this category is outside the user list.
 	if (rawSuggestion) {
-		return { category: otherName, suggestedCategory: rawSuggestion };
+	  return { category: otherName, suggestedCategory: rawSuggestion };
 	}
 
 	const aiCanonical = getCategoryCanonicalId(rawAi);
-	if (
-		rawAi &&
-		aiCanonical !== GENERIC_CATEGORY_ID &&
-		rawAi.toLowerCase() !== "other" &&
-		!userByCanonical.has(aiCanonical)
-	) {
-		return { category: otherName, suggestedCategory: rawAi };
+	if (rawAi) {
+		if (aiCanonical !== null && aiCanonical !== GENERIC_CATEGORY_ID && !userByCanonical.has(aiCanonical)) {
+			return { category: otherName, suggestedCategory: rawAi };
+		}
+		// Raw AI name is not a known official label (custom category).
+		if (aiCanonical === null && !userByCanonical.has((rawAi ?? '').toLowerCase().trim())) {
+			return { category: otherName, suggestedCategory: rawAi };
+		}
 	}
 
 	const resolvedCanonical = getCategoryCanonicalId(resolvedCategory);
-	const matched = userByCanonical.get(resolvedCanonical);
+	const resolvedCustomKey = (resolvedCategory ?? '').trim().toLowerCase();
+	const matched =
+		(resolvedCanonical ? userByCanonical.get(resolvedCanonical) : undefined) ??
+		(resolvedCustomKey ? userByCanonical.get(resolvedCustomKey) : undefined);
 	if (matched) {
 		return { category: matched, suggestedCategory: null };
 	}
 	return { category: otherName, suggestedCategory: null };
+}
+
+/** Use raw OCR only for literal custom names; a derived label can only bind a built-in. */
+function resolveReceiptDraftCategory(
+	derived: string,
+	raw: string | null | undefined,
+	suggestion: string | null | undefined,
+	rows: DisciplineUserCategory[] | null | undefined,
+	discipline: boolean,
+) {
+	const categories = usableDisciplineCategories(rows).filter((row) => isCategoryAvailable(row, "expense"));
+	const rawName = raw?.trim() ?? "";
+	const rawMatch = rawName ? resolveReceiptCategory(categories, rawName) : undefined;
+	const fallback = discipline && categories.length > 0
+		? suggestion?.trim() || (rawName && !isGenericCategory(rawName) && !rawMatch ? rawName : null)
+		: null;
+	const literal = rawMatch && !isOfficialCategoryLabel(rawName) && sameCategoryLabel(rawMatch.name, rawName)
+		? rawMatch : undefined;
+	const target = fallback ? "Lainnya" : derived;
+	const match = (!fallback ? literal : undefined) ?? findBuiltInCategory(categories, target)
+		?? (discipline ? findBuiltInCategory(categories, "Lainnya") : undefined);
+	return { category: match?.name ?? target, categoryId: match?.id, suggestedCategory: fallback };
 }
 
 /** Metadata for the review chip, attached only when a suggestion waits. */
@@ -193,6 +230,7 @@ type DraftSeed = {
 	transactionType: TransactionType;
 	amount: number | null;
 	category: string;
+	categoryId?: string;
 	description: string;
 	walletId: string | null;
 	targetWalletId?: string | null;
@@ -217,6 +255,7 @@ function buildDraft(seed: DraftSeed): TransactionDraft {
 		transactionType: seed.transactionType,
 		amount: seed.amount,
 		category: seed.category,
+		categoryId: seed.categoryId,
 		description: seed.description,
 		walletId: seed.walletId,
 		targetWalletId: seed.targetWalletId ?? null,
@@ -352,9 +391,9 @@ export function receiptExtractionToSummaryDraft(
 		merchant,
 		fallbackCategory: extraction.category,
 	});
-	const disciplined = disciplineCategory(
+	const disciplined = resolveReceiptDraftCategory(
 		categorized.category,
-		extraction.category ?? null,
+		extraction.category,
 		extraction.category_suggestion ?? null,
 		userCategories,
 		discipline,
@@ -365,6 +404,7 @@ export function receiptExtractionToSummaryDraft(
 		transactionType: "expense",
 		amount,
 		category: disciplined.category,
+		categoryId: disciplined.categoryId,
 		description: merchant ? `Struk ${merchant}` : "Transaksi dari struk",
 		walletId,
 		date,
@@ -478,7 +518,7 @@ export function receiptDraftsForMode(
 			merchant,
 			fallbackCategory: extraction.category,
 		});
-		const disciplined = disciplineCategory(
+		const disciplined = resolveReceiptDraftCategory(
 			categorized.category,
 			line.category ?? extraction.category ?? null,
 			line.categorySuggestion ?? extraction.category_suggestion ?? null,
@@ -490,6 +530,7 @@ export function receiptDraftsForMode(
 			transactionType: "expense",
 			amount: isValidRupiahAmount(line.amount) ? line.amount : null,
 			category: disciplined.category,
+			categoryId: disciplined.categoryId,
 			description: line.name,
 			walletId,
 			date,
@@ -547,6 +588,7 @@ export function draftFingerprint(drafts: TransactionDraft[]): string {
 				draft.description,
 				draft.merchant ?? "",
 				draft.targetWalletId ?? "",
+				...(draft.categoryId ? [draft.categoryId] : []),
 			].join("|"),
 		)
 		.join("||");

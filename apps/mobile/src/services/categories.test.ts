@@ -35,7 +35,25 @@ describe('dedupeCategoriesByCanonicalId', () => {
       { ...base, id: 'b', name: 'Belanja Bulanan', is_default: false, type: 'expense' },
       { ...base, id: 'c', name: 'Investment', is_default: true, type: 'expense' },
     ]);
-    expect(deduped.map((c) => c.name).sort()).toEqual(['Groceries', 'Investment']);
+    expect(deduped.map((c) => c.name).sort()).toEqual(['Belanja Bulanan', 'Groceries', 'Investment']);
+  });
+
+  test('keeps custom aliases and subcategories alongside their built-in category', () => {
+    const deduped = dedupeCategoriesByCanonicalId([
+      { ...base, id: 'default', name: 'Personal Shopping', is_default: true, type: 'expense' },
+      { ...base, id: 'custom', name: 'Tokopedia', is_default: false, type: 'expense' },
+      { ...base, id: 'sub', name: 'Belanja Pribadi', is_default: false, parent_id: 'default', type: 'expense' },
+    ]);
+    expect(deduped.map((category) => category.id)).toEqual(['default', 'custom', 'sub']);
+  });
+
+  test("preserves unmarked roots even when their labels match built-in translations", () => {
+    const local = { ...base, id: "custom-id", name: "Kartu Kredit", is_default: false, type: "expense" as const };
+    const english = { ...base, id: "custom-en", name: "Credit Card", is_default: false, type: "expense" as const };
+    expect(dedupeCategoriesByCanonicalId([local, english])).toEqual([local, english]);
+    const seed = { ...english, id: "seed", is_default: true };
+    const archived = { ...local, id: "archived", is_archived: true, merged_into: seed.id };
+    expect(dedupeCategoriesByCanonicalId([local, seed, english, archived])).toEqual([local, seed, english]);
   });
 });
 
@@ -108,6 +126,18 @@ describe('Category Service', () => {
       color: '#4A80F0',
       visual_locked_by_user: true,
     }));
+  });
+
+  test('does not expose archived rows or reseed a nonempty archived-only account', async () => {
+    const order = jest.fn().mockResolvedValue({ data: [
+      { id: 'archived', name: 'Old shopping', is_archived: true },
+    ], error: null });
+    const insert = jest.fn();
+    (supabase.from as jest.Mock).mockReturnValue({ select: () => ({ order }), insert });
+
+    await expect(listCategories()).resolves.toEqual([]);
+    await expect(listCategories({ forHistory: true })).resolves.toEqual([expect.objectContaining({ id: 'archived' })]);
+    expect(insert).not.toHaveBeenCalled();
   });
 
   test('listCategories should return array ordered by name asc', async () => {

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { areCategoryNamesEquivalent } from "./category-taxonomy";
+import { areCategoryNamesEquivalent, isCategoryAvailable, type CategoryIdentityRow } from "./category-taxonomy";
 
 /**
  * Aturan merchant → kategori yang dipelajari dari koreksi user (prinsip 3,
@@ -71,36 +71,42 @@ export async function upsertMerchantRule(
 	const merchantNorm = normalizeMerchant(merchant);
 	if (!merchantNorm) return;
 
-	const { data: existing, error: selectError } = await supabase
+	const existingQuery = supabase
 		.from("merchant_category_rules")
-		.select("id, hits")
+		.select("id, hits, category_id, categories(name)")
 		.eq("user_id", userKey)
-		.eq("merchant_norm", merchantNorm)
-		.is("household_id", householdId)
-		.limit(1);
+		.eq("merchant_norm", merchantNorm);
+	const { data: existing, error: selectError } = await (householdId
+		? existingQuery.eq("household_id", householdId)
+		: existingQuery.is("household_id", null)).limit(1);
 
 	if (selectError) throw selectError;
 
-	const prev = (existing ?? [])[0] as { id: string; hits: number } | undefined;
-	if (prev) {
+	const prevRow = (existing ?? [])[0] as
+		| { id: string; hits: number; category_id: string | null; categories?: Array<{ name: string | null }> | { name: string | null } | null }
+		| undefined;
+	const resolvedCategoryId = categoryId ?? prevRow?.category_id ?? null;
+	if (prevRow) {
 		await supabase
 			.from("merchant_category_rules")
 			.update({
-				category_name: categoryName,
-				category_id: categoryId,
-				hits: (prev.hits ?? 0) + 1,
+				category_id: resolvedCategoryId,
+				hits: (prevRow.hits ?? 0) + 1,
 				updated_at: new Date().toISOString(),
 			})
-			.eq("id", prev.id);
+			.eq("id", prevRow.id);
 		return;
 	}
+
+	// `category_id` is NOT NULL and the table has no `category_name` column, so a
+	// rule can only be recorded when the caller resolved a real category id.
+	if (!resolvedCategoryId) return;
 
 	await supabase.from("merchant_category_rules").insert({
 		user_id: userKey,
 		household_id: householdId,
 		merchant_norm: merchantNorm,
-		category_name: categoryName,
-		category_id: categoryId,
+		category_id: resolvedCategoryId,
 		source: "user_correction",
 		hits: 1,
 	});
@@ -112,8 +118,9 @@ export async function upsertMerchantRule(
  * tebakan dan masih cocok tipe transaksi).
  */
 export function applyMerchantRulesToDrafts(
-	drafts: Array<{ merchant: string | null; categoryName?: string; category?: string; suggestedCategory?: string | null }>,
+	drafts: Array<{ merchant: string | null; categoryName?: string; category?: string; categoryId?: string; transactionType?: string; suggestedCategory?: string | null }>,
 	rules: MerchantRule[],
+	categories?: readonly CategoryIdentityRow[],
 ): number {
 	if (rules.length === 0) return 0;
 	let applied = 0;
@@ -121,11 +128,17 @@ export function applyMerchantRulesToDrafts(
 		if (!draft.merchant?.trim()) continue;
 		const norm = normalizeMerchant(draft.merchant);
 		const rule = rules.find((item) => item.merchant_norm === norm);
-		if (!rule?.category_name) continue;
+		if (!rule) continue;
+		const category = categories?.find((row) => row.id && row.id === rule.category_id &&
+			draft.transactionType !== "transfer" && isCategoryAvailable(row, draft.transactionType ?? ""));
+		if (categories && !category) continue;
+		const name = category?.name ?? rule.category_name;
+		if (!name) continue;
 		const current = draft.categoryName ?? draft.category ?? "";
-		if (!current || !areCategoryNamesEquivalent(current, rule.category_name)) {
-			if (draft.categoryName != null) draft.categoryName = rule.category_name;
-			else if (draft.category != null) draft.category = rule.category_name;
+		if (category ? draft.categoryId !== category.id || current !== name : !areCategoryNamesEquivalent(current, name)) {
+			if (draft.categoryName != null) draft.categoryName = name;
+			else if (draft.category != null) draft.category = name;
+			if (category?.id) draft.categoryId = category.id;
 			// Aturan menang — saran AI untuk merchant ini tidak lagi relevan.
 			draft.suggestedCategory = null;
 			applied++;

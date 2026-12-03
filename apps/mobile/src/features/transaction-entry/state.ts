@@ -166,7 +166,14 @@ export function entryReducer(state: EntryState, action: EntryAction): EntryState
 			};
 
 		case "draft-updated":
-			return withDraft(state, action.key, (draft) => ({ ...draft, ...action.patch }));
+			return withDraft(state, action.key, (draft) => {
+				const { patch } = action;
+				const typeChanged = patch.transactionType !== undefined && patch.transactionType !== draft.transactionType;
+				const categoryChanged = patch.category !== undefined && patch.category !== draft.category;
+				const next = { ...draft, ...patch };
+				if (typeChanged || (categoryChanged && !patch.categoryId)) delete next.categoryId;
+				return next;
+			});
 
 		case "draft-acknowledged":
 			return withDraft(state, action.key, (draft) => acknowledgeField(draft, action.field));

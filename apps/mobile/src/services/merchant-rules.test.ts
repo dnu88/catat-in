@@ -15,6 +15,20 @@ const rules: MerchantRule[] = [
 ];
 
 describe("applyMerchantRulesToDrafts", () => {
+	it("applies the learned ID even when the category label is unchanged", () => {
+		const drafts = [{ merchant: "indomaret", transactionType: "expense", category: "Groceries", categoryId: "same-name-other-id" }];
+		expect(applyMerchantRulesToDrafts(drafts, rules, [{ id: "cat-groceries", name: "Groceries", type: "expense" }])).toBe(1);
+		expect(drafts[0].categoryId).toBe("cat-groceries");
+	});
+
+	it("does not replace the draft with an archived or wrong-type learned rule", () => {
+		const draft = { merchant: "indomaret", transactionType: "expense", category: "Other expenses" };
+		for (const category of [{ is_archived: true, type: "expense" }, { type: "income" }]) {
+			expect(applyMerchantRulesToDrafts([draft], rules, [{ id: "cat-groceries", name: "Groceries", ...category }])).toBe(0);
+		}
+		expect(draft.category).toBe("Other expenses");
+	});
+
 	it("override kategori draf saat merchant match dan kategori berbeda", () => {
 		const drafts = [
 			{ merchant: "Indomaret", categoryName: "Other expenses", suggestedCategory: "Belanja Pribadi" as string | null },

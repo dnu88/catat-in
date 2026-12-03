@@ -1,5 +1,12 @@
 import type { TransactionType } from "../../services/transactions";
-import { areCategoryNamesEquivalent } from "../../services/category-taxonomy";
+import {
+	areCategoryNamesEquivalent,
+	findBuiltInCategory,
+	isCategoryAvailable,
+	resolveReceiptCategory,
+	sameCategoryLabel,
+	type CategoryIdentityRow,
+} from "../../services/category-taxonomy";
 
 /**
  * Transaction entry draft contract.
@@ -21,6 +28,8 @@ export type TransactionDraft = {
 	transactionType: TransactionType;
 	amount: number | null;
 	category: string;
+	/** Exact category identity selected or resolved for this draft. */
+	categoryId?: string;
 	description: string;
 	walletId: string | null;
 	targetWalletId: string | null;
@@ -43,15 +52,25 @@ export type WalletOption = {
 	is_active?: boolean;
 };
 
-export type CategoryOption = {
-	name: string;
-	/**
-	 * P2 category discipline: id kategori user bila diketahui, dipakai untuk
-	 * menulis transactions.category_id saat simpan. Opsional — caller tanpa id
-	 * (legacy) tetap valid; server resolve dari nama.
-	 */
-	id?: string;
-};
+export type CategoryOption = CategoryIdentityRow;
+
+/** Shared by the RPC payload and merchant learning. An invalid ID never falls back to a name. */
+export function resolveDraftCategory(
+	draft: TransactionDraft,
+	categories: readonly CategoryOption[],
+	categoryDiscipline: boolean,
+): CategoryOption | undefined {
+	if (draft.transactionType === "transfer") return undefined;
+	const candidates = categories.filter((row) => row.id && isCategoryAvailable(row, draft.transactionType));
+	if (draft.categoryId) {
+		return candidates.find((row) => row.id === draft.categoryId && sameCategoryLabel(row.name, draft.category));
+	}
+	if (draft.source === "image") return resolveReceiptCategory(candidates, draft.category);
+	if (!categoryDiscipline) return undefined;
+	const exact = candidates.filter((row) => sameCategoryLabel(row.name, draft.category));
+	if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+	return findBuiltInCategory(candidates, draft.category);
+}
 
 export type DraftValidationContext = {
 	wallets: WalletOption[];
@@ -63,6 +82,8 @@ export type DraftValidationContext = {
 	 * the user to choose again instead of silently saving an unscoped row.
 	 */
 	allowMissingWallet?: boolean;
+	/** The receipt RPC's legacy name fallback does not safely filter archived rows. */
+	requireReceiptCategoryId?: boolean;
 };
 
 export type DraftFieldErrors = {
@@ -170,6 +191,15 @@ export function validateDraft(
 	const name = draft.category?.trim();
 	if (!name) {
 		errors.category = "MISSING_CATEGORY";
+	} else if (draft.categoryId || (draft.source === "image" && context.requireReceiptCategoryId)) {
+		const resolved = resolveDraftCategory(draft, context.categories, false);
+		if (!resolved) {
+			// An ID that no longer exists (archived or removed while the draft
+			// was open) must not block replay of an already-committed request.
+			// Only a draft with a missing or stale *name* is rejected by the
+			// server; the user can then pick a valid category.
+			errors.category = "UNKNOWN_CATEGORY";
+		}
 	} else if (
 		context.categories.length > 0 &&
 		// Categories are compared by canonical identity, not by literal string:
@@ -177,7 +207,7 @@ export function validateDraft(
 		// list carries the stored (often English) name, and both describe the
 		// same category. A literal match would reject every localised draft.
 		!context.categories.some((category) =>
-			areCategoryNamesEquivalent(category.name, name),
+			isCategoryAvailable(category, draft.transactionType) && areCategoryNamesEquivalent(category.name, name),
 		)
 	) {
 		errors.category = "UNKNOWN_CATEGORY";
@@ -256,6 +286,7 @@ export function createDraft(
 		transactionType: partial.transactionType ?? "expense",
 		amount: partial.amount ?? null,
 		category: partial.category ?? "",
+		...(partial.categoryId ? { categoryId: partial.categoryId } : {}),
 		description: partial.description ?? "",
 		walletId: partial.walletId ?? null,
 		targetWalletId: partial.targetWalletId ?? null,

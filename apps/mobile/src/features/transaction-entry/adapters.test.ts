@@ -497,7 +497,52 @@ describe("category discipline (voice & receipt)", () => {
 	});
 });
 
+describe("receipt category identity", () => {
+	const rows = [
+		{ id: "custom-alias", name: "Tokopedia", is_default: false },
+		{ id: "same-label-sub", name: "Belanja Pribadi", is_default: false, parent_id: "root" },
+		{ id: "archived-default", name: "Belanja Pribadi", is_default: true, is_archived: true },
+		{ id: "builtin", name: "Personal Shopping", is_default: true },
+	];
+
+	test.each(["total", "items"] as const)("resolves built-in OCR before custom collisions in %s mode", (mode) => {
+		const receipt = { ...receiptTotal, merchant: null, category: "Belanja Pribadi",
+			items: [{ name: "Item 1", qty: 1, price: receiptTotal.total_amount!, category: "Personal Shopping" }] };
+		expect(receiptDraftsForMode(receipt, mode, "w1", rows, true)[0]).toMatchObject({
+			category: "Personal Shopping", categoryId: "builtin",
+		});
+	});
+
+	test.each([
+		["Sport", "Olahraga", "health"],
+		["Personal Shopping", "Belanja Pribadi", "household-care"],
+	])("binds migrated built-in %s for summary and item OCR", (name, localized, parentId) => {
+		const migrated = [{ id: "child", name, parent_id: parentId, type: "expense", is_default: true }];
+		const receipt = { ...receiptTotal, merchant: null, category: localized,
+			items: [{ name: "Item 1", qty: 1, price: receiptTotal.total_amount!, category: localized }] };
+		for (const mode of ["total", "items"] as const) {
+			expect(receiptDraftsForMode(receipt, mode, "w1", migrated, true)[0]).toMatchObject({
+				category: name, categoryId: "child",
+			});
+		}
+	});
+
+	test("preserves a literal custom OCR alias but never binds a derived label to a custom subcategory", () => {
+		expect(receiptExtractionToSummaryDraft({ ...receiptTotal, merchant: null, category: "Tokopedia" }, "w1", rows, false))
+			.toMatchObject({ category: "Tokopedia", categoryId: "custom-alias" });
+		const withoutBuiltin = [rows[1], rows[2]];
+		expect(receiptDraftsForMode({ ...receiptTotal, merchant: null,
+			items: [{ name: "Charger", qty: 1, price: receiptTotal.total_amount! }] },
+		"items", "w1", withoutBuiltin, false)[0]?.categoryId).toBeUndefined();
+	});
+});
+
 describe("draft fingerprint", () => {
+	test("distinguishes two selected categories with the same label", () => {
+		const draft = baseDraft({ category: "Food & Beverage" });
+		expect(draftFingerprint([{ ...draft, categoryId: "builtin" }]))
+			.not.toBe(draftFingerprint([{ ...draft, categoryId: "custom" }]));
+	});
 	test("is stable for identical payloads regardless of key", () => {
 		const first = baseDraft({ key: "draft-a" });
 		const second = baseDraft({ key: "draft-b" });

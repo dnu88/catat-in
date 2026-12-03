@@ -128,6 +128,13 @@ describe("TransactionFields — bilingual labels", () => {
 		mockStoredLanguage = null;
 	});
 
+	it("keeps a custom receipt category name as written in the English UI", async () => {
+		mockStoredLanguage = "en";
+		renderFields(makeDraft({ source: "image", category: "Cuci Kiloan" }));
+		expect(await screen.findByText(entryCopy("en").categoryLabel)).toBeTruthy();
+		expect(screen.getByTestId("tf-category").props.accessibilityValue.text).toBe("Cuci Kiloan");
+	});
+
 	it("renders Indonesian labels by default", async () => {
 		mockStoredLanguage = "id";
 		renderFields(makeDraft());
