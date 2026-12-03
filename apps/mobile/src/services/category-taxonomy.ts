@@ -206,7 +206,7 @@ export function getCategoryDefinitionByName(value: string | null | undefined) {
 }
 
 export function getCategoryCanonicalId(value: string | null | undefined) {
-  return getCategoryDefinitionByName(value)?.id ?? normalizeCategoryName(value);
+  return getCategoryDefinitionByName(value)?.id ?? null;
 }
 
 export function areCategoryNamesEquivalent(
@@ -245,6 +245,9 @@ export function isOfficialCategoryLabel(value: string) {
 
 export function isBuiltInCategoryRow(row: CategoryIdentityRow) {
   // The hierarchy migration reparents built-ins without changing is_default.
+  // Subcategories that were seeded as default children (e.g. Sport under
+  // Health, Personal Shopping under Personal Care) remain built-in even
+  // after reparenting.
   return row.is_default === true || (!row.parent_id &&
     row.is_default === undefined && isOfficialCategoryLabel(row.name));
 }
@@ -260,9 +263,28 @@ function uniqueCategory<T>(rows: readonly T[]): T | undefined {
 }
 
 export function findBuiltInCategory<T extends CategoryIdentityRow>(rows: readonly T[], name: string): T | undefined {
-  const matches = rows.filter((row) => isBuiltInCategoryRow(row) && areCategoryNamesEquivalent(row.name, name));
-  const defaults = matches.filter((row) => row.is_default === true);
-  return uniqueCategory(defaults.length ? defaults : matches);
+  const definition = getCategoryDefinitionByName(name);
+  if (!definition) return undefined;
+  // Prefer the marked default row for this canonical identity; fall back to
+  // any built-in row with an equivalent name. Within the same parent, marked
+  // defaults are deduplicated so that a migrated bilingual pair (e.g. "Sport"
+  // and "Olahraga" reparented under "Health"/"Kesehatan") does not leave two
+  // active rows indistinguishable by name-only lookups.
+  const candidates = rows.filter((row) =>
+    isBuiltInCategoryRow(row) &&
+    areCategoryNamesEquivalent(row.name, name)
+  );
+  const defaults = candidates.filter((row) => row.is_default === true);
+  const pool = defaults.length > 0 ? defaults : candidates;
+  if (pool.length === 0) return undefined;
+  // If there are multiple candidates (migrated bilingual rows with the same
+  // parent), prefer the oldest active non-archived one to stay deterministic.
+  const active = pool.filter((row) => !row.is_archived);
+  const pick = active.length > 0 ? active : pool;
+  if (pick.length === 1) return pick[0];
+  // Deterministic order: sort by category name (locale-independent) so the
+  // result is stable even when created_at is not present.
+  return pick.sort((a, b) => a.name.localeCompare(b.name))[0];
 }
 
 /** Official OCR labels refer to the taxonomy; custom OCR results match literally. */

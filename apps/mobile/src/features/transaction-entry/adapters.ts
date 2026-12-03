@@ -125,10 +125,16 @@ function disciplineCategory(
 
 	const userByCanonical = new Map<string, string>();
 	for (const category of userCategories) {
-		const canonical = getCategoryCanonicalId(category.name);
-		if (canonical && !userByCanonical.has(canonical)) {
-			userByCanonical.set(canonical, category.name.trim());
-		}
+	  const canonical = getCategoryCanonicalId(category.name);
+	  if (canonical && !userByCanonical.has(canonical)) {
+	    userByCanonical.set(canonical, category.name.trim());
+	  }
+	  // Also index by normalized custom name so a custom category name is found
+	  // when it is not an official label.
+	  const customKey = (category.name ?? '').trim().toLowerCase();
+	  if (customKey && !userByCanonical.has(customKey)) {
+	    userByCanonical.set(customKey, category.name.trim());
+	  }
 	}
 	const otherName = disciplineOtherName(userCategories);
 
@@ -136,21 +142,25 @@ function disciplineCategory(
 	const rawSuggestion = (aiSuggestion ?? "").trim();
 	// The backend already decided this category is outside the user list.
 	if (rawSuggestion) {
-		return { category: otherName, suggestedCategory: rawSuggestion };
+	  return { category: otherName, suggestedCategory: rawSuggestion };
 	}
 
 	const aiCanonical = getCategoryCanonicalId(rawAi);
-	if (
-		rawAi &&
-		aiCanonical !== GENERIC_CATEGORY_ID &&
-		rawAi.toLowerCase() !== "other" &&
-		!userByCanonical.has(aiCanonical)
-	) {
-		return { category: otherName, suggestedCategory: rawAi };
+	if (rawAi) {
+		if (aiCanonical !== null && aiCanonical !== GENERIC_CATEGORY_ID && !userByCanonical.has(aiCanonical)) {
+			return { category: otherName, suggestedCategory: rawAi };
+		}
+		// Raw AI name is not a known official label (custom category).
+		if (aiCanonical === null && !userByCanonical.has((rawAi ?? '').toLowerCase().trim())) {
+			return { category: otherName, suggestedCategory: rawAi };
+		}
 	}
 
 	const resolvedCanonical = getCategoryCanonicalId(resolvedCategory);
-	const matched = userByCanonical.get(resolvedCanonical);
+	const resolvedCustomKey = (resolvedCategory ?? '').trim().toLowerCase();
+	const matched =
+		(resolvedCanonical ? userByCanonical.get(resolvedCanonical) : undefined) ??
+		(resolvedCustomKey ? userByCanonical.get(resolvedCustomKey) : undefined);
 	if (matched) {
 		return { category: matched, suggestedCategory: null };
 	}

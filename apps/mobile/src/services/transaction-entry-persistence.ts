@@ -216,6 +216,13 @@ function classifyError(error: unknown): EntryPersistenceErrorKind {
 		return "validation";
 	}
 
+	// The category row was deleted between selection and insert. The write was
+	// rejected whole, so the user just needs to pick a category again; sending
+	// them to reconciliation would misreport a deterministic validation failure.
+	if (code === "23503" && message.includes("category")) {
+		return "validation";
+	}
+
 	// Transport-level failures (fetch throws, not a PostgREST error object).
 	if (
 		name === "AbortError" ||
@@ -242,6 +249,8 @@ function toEntryError(error: unknown): EntryPersistenceError {
 function toBudgetSyncTransaction(transaction: Transaction) {
 	return {
 		id: transaction.id,
+		ownerId: transaction.user_id,
+		categoryId: transaction.category_id,
 		transaction_type: transaction.transaction_type,
 		type: transaction.type,
 		amount: transaction.amount,

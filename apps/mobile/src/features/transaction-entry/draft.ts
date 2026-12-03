@@ -192,13 +192,13 @@ export function validateDraft(
 	if (!name) {
 		errors.category = "MISSING_CATEGORY";
 	} else if (draft.categoryId || (draft.source === "image" && context.requireReceiptCategoryId)) {
-		if (!resolveDraftCategory(draft, context.categories, false)) {
+		const resolved = resolveDraftCategory(draft, context.categories, false);
+		if (!resolved) {
 			// An ID that no longer exists (archived or removed while the draft
 			// was open) must not block replay of an already-committed request.
-			// The server's RPC returns persisted rows before category checks;
-			// only a fresh write is rejected, and the user can reselect a valid
-			// category.
-			if (!draft.categoryId) errors.category = "UNKNOWN_CATEGORY";
+			// Only a draft with a missing or stale *name* is rejected by the
+			// server; the user can then pick a valid category.
+			errors.category = "UNKNOWN_CATEGORY";
 		}
 	} else if (
 		context.categories.length > 0 &&

@@ -82,27 +82,30 @@ export async function upsertMerchantRule(
 
 	if (selectError) throw selectError;
 
-	const prev = (existing ?? [])[0] as { id: string; hits: number; category_id: string | null; categories?: { name: string | null } | null } | undefined;
-	const resolvedCategoryId = categoryId ?? prev?.category_id ?? null;
-	const resolvedName = categoryName || prev?.categories?.name || "";
-	if (prev) {
+	const prevRow = (existing ?? [])[0] as
+		| { id: string; hits: number; category_id: string | null; categories?: Array<{ name: string | null }> | { name: string | null } | null }
+		| undefined;
+	const resolvedCategoryId = categoryId ?? prevRow?.category_id ?? null;
+	if (prevRow) {
 		await supabase
 			.from("merchant_category_rules")
 			.update({
-				category_name: resolvedName,
 				category_id: resolvedCategoryId,
-				hits: (prev.hits ?? 0) + 1,
+				hits: (prevRow.hits ?? 0) + 1,
 				updated_at: new Date().toISOString(),
 			})
-			.eq("id", prev.id);
+			.eq("id", prevRow.id);
 		return;
 	}
+
+	// `category_id` is NOT NULL and the table has no `category_name` column, so a
+	// rule can only be recorded when the caller resolved a real category id.
+	if (!resolvedCategoryId) return;
 
 	await supabase.from("merchant_category_rules").insert({
 		user_id: userKey,
 		household_id: householdId,
 		merchant_norm: merchantNorm,
-		category_name: resolvedName,
 		category_id: resolvedCategoryId,
 		source: "user_correction",
 		hits: 1,

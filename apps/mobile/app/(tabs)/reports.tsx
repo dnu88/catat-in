@@ -253,6 +253,7 @@ function filterReportTransactionsByDateRange(
 type ReportCategoryRoot = {
 	rootKey: string;
 	rootName: string;
+	rootId: string | null;
 	subKey: string | null;
 	subName: string | null;
 };
@@ -297,6 +298,23 @@ function findReportCategory(
 	return null;
 }
 
+function resolveFlatReportCategoryKey(
+	transaction: ReportTransaction,
+	categoryList: Category[],
+): string {
+	const name = (transaction.category || "other").trim() || "other";
+	// An explicit id wins: two custom subcategories may share the same label.
+	const byId = transaction.categoryId
+		? categoryList.find((category) => category.id === transaction.categoryId)
+		: undefined;
+	if (byId) return getCategoryCanonicalId(byId.name) ?? byId.id;
+	const canonical = getCategoryCanonicalId(name);
+	if (canonical) return canonical;
+	const byName = categoryList.find((category) => category.name === name);
+	if (byName) return byName.id;
+	return normalizeCategoryName(name) || "other_expenses";
+}
+
 function resolveReportCategoryRoot(
 	transaction: ReportTransaction,
 	categoryList: Category[],
@@ -315,6 +333,7 @@ function resolveReportCategoryRoot(
 			return {
 				rootKey: getCategoryCanonicalId(parentRow.name) || parentRow.id,
 				rootName: parentRow.name,
+				rootId: parentRow.id,
 				subKey: isSub ? matched!.id : null,
 				subName: isSub ? matched!.name : null,
 			};
@@ -331,6 +350,7 @@ function resolveReportCategoryRoot(
 			return {
 				rootKey: getCategoryCanonicalId(rootRow.name) || rootRow.id,
 				rootName: rootRow.name,
+				rootId: rootRow.id,
 				subKey: isSub ? matched.id : null,
 				subName: isSub ? matched.name : null,
 			};
@@ -338,8 +358,9 @@ function resolveReportCategoryRoot(
 	}
 
 	return {
-		rootKey: getCategoryCanonicalId(sourceName) || "other_expenses",
+		rootKey: resolveFlatReportCategoryKey(transaction, categoryList),
 		rootName: sourceName,
+		rootId: null,
 		subKey: null,
 		subName: null,
 	};
@@ -1008,7 +1029,11 @@ export default function ReportsScreen() {
 			const sourceName =
 				(transaction.category || "").toString().trim() ||
 				(isEn ? "Other expenses" : "Lainnya");
-			const key = getCategoryCanonicalId(sourceName) || "other_expenses";
+			// Custom categories have no taxonomy id; keep their own name instead of
+			// collapsing every custom name into a single "Other expenses" bucket.
+			const key =
+				getCategoryCanonicalId(sourceName) ??
+				(normalizeCategoryName(sourceName) || "other_expenses");
 			const current = grouped.get(key);
 			grouped.set(key, {
 				amount: (current?.amount || 0) + (transaction.amount || 0),
@@ -1081,7 +1106,7 @@ export default function ReportsScreen() {
 					categoryHierarchyForUser
 						? resolveReportCategoryRoot(transaction, categoryOptions).rootKey ===
 							selectedCategoryId
-						: (getCategoryCanonicalId(transaction.category || "other") || "other_expenses") ===
+						: resolveFlatReportCategoryKey(transaction, categoryOptions) ===
 							selectedCategoryId,
 				)
 				.sort((a, b) => (b.date || "").localeCompare(a.date || ""))
@@ -1387,7 +1412,7 @@ export default function ReportsScreen() {
 					0,
 				);
 				if (expenseTx.length > 0 && totalExpense > 0) {
-					const grouped = new Map<string, { amount: number; sourceName: string }>();
+					const grouped = new Map<string, { amount: number; sourceName: string; rootId: string | null }>();
 					for (const t of expenseTx) {
 						const sourceName = (t.category || "other").toString().trim() || "other";
 						// ON: agregasi per INDUK; sub menempel ke induknya.
@@ -1396,12 +1421,13 @@ export default function ReportsScreen() {
 							: null;
 						const key =
 							resolved?.rootKey ??
-							(getCategoryCanonicalId(sourceName) || "other_expenses");
+							resolveFlatReportCategoryKey(t, loadedCategories);
 						const displayName = resolved?.rootName ?? sourceName;
 						const current = grouped.get(key);
 						grouped.set(key, {
 							amount: (current?.amount || 0) + (t.amount || 0),
 							sourceName: current?.sourceName ?? displayName,
+							rootId: current?.rootId ?? resolved?.rootId ?? null,
 						});
 					}
 					const generated = Array.from(grouped.entries())
@@ -1411,7 +1437,9 @@ export default function ReportsScreen() {
 								1,
 								Math.round((amount / totalExpense) * 100),
 							);
-							const categorySource = findHistoricalCategoryByName(group.sourceName, loadedCategories);
+							const categorySource = group.rootId
+								? loadedCategories.find((c) => c.id === group.rootId)
+								: findHistoricalCategoryByName(group.sourceName, loadedCategories);
 							const categoryName = categorySource?.name ?? group.sourceName;
 							const categoryMeta = resolveCategoryVisual({
 								categoryId: categorySource?.id,
@@ -2176,7 +2204,7 @@ export default function ReportsScreen() {
 
 							{dynamicCategories.map((cat, idx) => (
 								<Pressable
-									key={cat.label}
+									key={cat.id}
 									testID={`reports-category-row-${cat.id}`}
 									accessibilityRole="button"
 									accessibilityLabel={tx.openCategoryA11y(cat.label)}

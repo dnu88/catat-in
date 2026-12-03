@@ -62,6 +62,7 @@ import {
 	getLocalizedCategoryName,
 	getReceiptCategoryLabel,
 	isBuiltInCategoryRow,
+	normalizeCategoryName,
 	isCategoryAvailable,
 } from "../../src/services/category-taxonomy";
 import {
@@ -256,9 +257,15 @@ function resolveAiCategoryName(
 ): { name: string; suggestion: string | null } {
 	const rawName = typeof category === "string" && category.trim() ? category.trim() : "other";
 	const canonicalId = getCategoryCanonicalId(rawName);
-	const existing = categories.find(
-		(option) => getCategoryCanonicalId(option.name) === canonicalId,
-	);
+	// Custom categories have no taxonomy id. Comparing raw canonical ids would
+	// then match the first category that also has none, so custom names must be
+	// compared literally instead.
+	const existing = canonicalId
+		? categories.find((option) => getCategoryCanonicalId(option.name) === canonicalId)
+		: categories.find(
+				(option) =>
+					normalizeCategoryName(option.name) === normalizeCategoryName(rawName),
+			);
 	if (existing) return { name: getLocalizedCategoryName(existing.name, language), suggestion: null };
 
 	if (discipline) {

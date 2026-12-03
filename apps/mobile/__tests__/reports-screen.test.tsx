@@ -706,6 +706,7 @@ describe("ReportsScreen visual parity", () => {
 	});
 
 	it("flag categoryHierarchy OFF: sub tetap kategori terpisah dan modal tanpa rincian sub", async () => {
+		(globalThis as { __KASWISE_FEATURE_FLAGS__?: unknown }).__KASWISE_FEATURE_FLAGS__ = {};
 		mockCategories = [
 			{
 				id: "parent-food",
@@ -748,11 +749,13 @@ describe("ReportsScreen visual parity", () => {
 
 		const parentRow = await screen.findByTestId("reports-category-row-food_beverage");
 		expect(parentRow).toHaveTextContent(/Rp 200\.000/);
-		const subRow = await screen.findByTestId("reports-category-row-kopi");
+		const subRow = await screen.findByTestId("reports-category-row-sub-kopi");
 		expect(subRow).toHaveTextContent(/Rp 300\.000/);
 
 		fireEvent.press(subRow);
-		await screen.findByTestId("reports-category-detail-modal");
+		const detail = await screen.findByTestId("reports-category-detail-modal");
+		expect(detail).toHaveTextContent(/Latte/);
+		expect(detail).not.toHaveTextContent(/Nasi padang/);
 		expect(screen.queryByTestId("reports-category-sub-breakdown")).toBeNull();
 		expect(screen.queryByTestId("reports-category-sub-general-list")).toBeNull();
 	});
