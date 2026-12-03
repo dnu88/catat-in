@@ -63,7 +63,10 @@ export function resolveDraftCategory(
 	if (draft.transactionType === "transfer") return undefined;
 	const candidates = categories.filter((row) => row.id && isCategoryAvailable(row, draft.transactionType));
 	if (draft.categoryId) {
-		return candidates.find((row) => row.id === draft.categoryId && sameCategoryLabel(row.name, draft.category));
+		// The ID is the identity. A label may be a localised spelling of the same
+		// row, so requiring a literal label match would reject a category the user
+		// just picked from the picker.
+		return candidates.find((row) => row.id === draft.categoryId);
 	}
 	if (draft.source === "image") return resolveReceiptCategory(candidates, draft.category);
 	if (!categoryDiscipline) return undefined;

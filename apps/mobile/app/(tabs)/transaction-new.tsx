@@ -542,7 +542,15 @@ export default function TransactionNewScreen() {
 	);
 
 	const draftCategories = useMemo<DraftCategoryOption[]>(() => {
-		const base = categories.map(({ name }) => ({ name }));
+		// Keep `id` (and the flags validation reads): the picker now stores the
+		// selected id on the draft, and a name-only context cannot resolve it.
+		const base = categories.map((option) => ({
+			id: option.id,
+			name: option.name,
+			type: option.type,
+			is_default: option.isDefault,
+			parent_id: option.parentId ?? null,
+		}));
 		if (
 			draft.category &&
 			!base.some((option) => areCategoryNamesEquivalent(option.name, draft.category))
@@ -568,6 +576,16 @@ export default function TransactionNewScreen() {
 		canCreate &&
 		canSaveDraft(draft, draftValidationContext) &&
 		!submitting;
+
+	// A draft may carry only the label while the user picked a concrete row; keep
+	// the identity so the saved transaction stores category_id, not just a name.
+	// Declared as a hoisted function: the submit handler above this line uses it.
+	function categoryIdForName(name: string | null | undefined) {
+		return (
+			categories.find((option) => option.name === name)?.id ??
+			categories.find((option) => areCategoryNamesEquivalent(option.name, name))?.id
+		);
+	}
 
 	const compactCategoryOptions = useMemo(() => {
 		const names = categories
@@ -639,6 +657,7 @@ export default function TransactionNewScreen() {
 			transaction_type: txType,
 			amount: amountValue,
 			category: txType === "transfer" ? "Transfer" : resolvedCategory,
+			category_id: txType === "transfer" ? undefined : draft.categoryId ?? categoryIdForName(resolvedCategory),
 			description: txType === "transfer"
 				? `${wallets.find((w) => w.id === walletId)?.name ?? "Sumber"} → ${wallets.find((w) => w.id === targetWalletId)?.name ?? "Tujuan"}`
 				: resolvedDescription,
@@ -705,6 +724,10 @@ export default function TransactionNewScreen() {
 			amount: draft.amount ?? 0,
 			category:
 				draft.transactionType === "transfer" ? "Transfer" : draft.category.trim(),
+			category_id:
+				draft.transactionType === "transfer"
+					? undefined
+					: draft.categoryId ?? categoryIdForName(draft.category),
 			description:
 				draft.transactionType === "transfer"
 					? `${sourceName} → ${targetName}`
@@ -1185,7 +1208,7 @@ export default function TransactionNewScreen() {
 														accessibilityLabel={tx.pickCategory(label)}
 														accessibilityState={{ selected }}
 														onPress={() => {
-															handleDraftChange({ category: name });
+															handleDraftChange({ category: name, categoryId: categoryIdForName(name) });
 															closeCompactPicker();
 														}}
 														style={[
@@ -1220,7 +1243,7 @@ export default function TransactionNewScreen() {
 										accessibilityLabel={featureFlags.simplePremiumExperience && selected ? `${tx.pickCategory(name)}, ${isEn ? "Selected" : "Terpilih"}` : tx.pickCategory(name)}
 										accessibilityState={{ selected }}
 										onPress={() => {
-											handleDraftChange({ category: name });
+											handleDraftChange({ category: name, categoryId: categoryIdForName(name) });
 											closeCompactPicker();
 										}}
 										style={[
