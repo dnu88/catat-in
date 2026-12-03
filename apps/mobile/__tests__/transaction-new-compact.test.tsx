@@ -248,6 +248,8 @@ describe("transaction-new compact entry (transactionEntryV2)", () => {
 			expect.objectContaining({
 				amount: 50000,
 				category: "Makan & Minum",
+				// Identity must be persisted, not just the label.
+				category_id: "cat-1",
 				transaction_type: "expense",
 				wallet_id: "wallet-1",
 				is_verified: true,
