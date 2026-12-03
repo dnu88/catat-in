@@ -215,7 +215,15 @@ export function areCategoryNamesEquivalent(
 ) {
   const leftKey = getCategoryCanonicalId(left);
   const rightKey = getCategoryCanonicalId(right);
-  return Boolean(leftKey && rightKey && leftKey === rightKey);
+  if (leftKey && rightKey) return leftKey === rightKey;
+
+  // At least one side is a user-created label with no taxonomy id. Two different
+  // custom labels are NOT equivalent, but the same label must still equal itself:
+  // manual entry saves only the label, so an exact match is the only identity we
+  // have. Without this, every custom category is rejected as UNKNOWN_CATEGORY.
+  const leftName = normalizeCategoryName(left);
+  const rightName = normalizeCategoryName(right);
+  return Boolean(leftName && leftName === rightName);
 }
 
 export function getLocalizedCategoryName(
