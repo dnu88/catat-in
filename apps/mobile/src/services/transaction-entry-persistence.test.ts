@@ -232,6 +232,20 @@ describe("saveEntry normalisation and budget sync", () => {
 		expect(syncEnvelopeAllocationForTransaction).toHaveBeenCalledTimes(1);
 	});
 
+	test("passes the saved category identity and owner to household budget sync", async () => {
+		(supabase.rpc as jest.Mock).mockResolvedValue({
+			data: [{ ...insertedRow, user_id: "member-1", household_id: "hh-1", category_id: "member-food-id" }],
+			error: null,
+		});
+
+		await saveEntry({ requestId: "req-h", fingerprint: "fp-h", context: householdContext,
+			drafts: [draft()], wallets, categories });
+
+		expect(syncEnvelopeAllocationForTransaction).toHaveBeenCalledWith(supabase,
+			expect.objectContaining({ id: "tx-1", ownerId: "member-1", categoryId: "member-food-id", amount: 35000 }),
+			"user-1", { type: "household", householdId: "hh-1", role: "member" });
+	});
+
 	test("a budget-sync failure sets budgetSyncWarning without failing the save", async () => {
 		const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
 		(syncEnvelopeAllocationForTransaction as jest.Mock).mockRejectedValue(

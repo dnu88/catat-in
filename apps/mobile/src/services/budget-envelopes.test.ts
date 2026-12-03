@@ -306,10 +306,16 @@ describe("budget envelope service query builders", () => {
 		expect(result[0].transaction_description).toBe("Fore Coffee");
 	});
 
-	function mockTransactionAllocationSync(envelopes: BudgetEnvelope[]) {
+	function mockTransactionAllocationSync(
+		envelopes: BudgetEnvelope[],
+		categories: { id: string; name: string; is_default: boolean }[] = [],
+		transactions: Record<string, unknown>[] = [],
+		transactionSchema: "current" | "text-only" = "current",
+	) {
 		const envelopeRows = envelopes.map(({ parent_category_name, ...row }) => ({
 			...row,
-			category: parent_category_name ? { name: parent_category_name } : null,
+			category: categories.find(({ id }) => id === row.parent_category_id) ??
+				(parent_category_name ? { id: row.parent_category_id, name: parent_category_name } : null),
 		}));
 		const deleteChain = {
 			eq: jest.fn(() => Promise.resolve({ error: null })),
@@ -324,12 +330,34 @@ describe("budget envelope service query builders", () => {
 			delete: jest.fn(() => deleteChain),
 			insert: jest.fn(() => Promise.resolve({ error: null })),
 		};
-		const supabase = {
-			from: jest.fn((table: string) =>
-				table === "budget_envelopes" ? envelopeChain : allocationChain,
-			),
+		const categoryChain = {
+			select: jest.fn(() => categoryChain),
+			eq: jest.fn((_key: string, id: string) => ({
+				maybeSingle: async () => ({ data: categories.find((category) => category.id === id) ?? null, error: null }),
+			})),
 		};
-		return { supabase, deleteBy: deleteChain.eq, insert: allocationChain.insert };
+		let selected = "";
+		const transactionChain = {
+			select: jest.fn((fields: string) => {
+				selected = fields;
+				return transactionChain;
+			}),
+			is: jest.fn(() => transactionChain),
+			eq: jest.fn(() => transactionChain),
+			then: (resolve: (value: unknown) => void) => {
+				const code = transactionSchema === "text-only" && (selected.includes("category_identity:")
+					? "PGRST200" : selected.includes("category_id") ? "42703" : null);
+				resolve(code ? { data: null, error: { code } } : { data: transactions, error: null });
+			},
+		};
+		const tables = {
+			budget_envelopes: envelopeChain,
+			categories: categoryChain,
+			transactions: transactionChain,
+			transaction_envelope_allocations: allocationChain,
+		};
+		const supabase = { from: jest.fn((table: keyof typeof tables) => tables[table]) };
+		return { supabase, deleteBy: deleteChain.eq, insert: allocationChain.insert, envelopeChain, transactionChain };
 	}
 
 	const foodExpense = {
@@ -341,6 +369,76 @@ describe("budget envelope service query builders", () => {
 		merchant: "Kopi Kenangan",
 		date: "2026-05-12",
 	};
+	const household = { type: "household", householdId: "home-1", role: "member" } as const;
+
+	it("allocates the same amount on member save and owner backfill with owner-only category RLS", async () => {
+		const memberCategory = { id: "member-food-id", name: "Food & Beverage", type: "expense", is_default: true };
+		const ownerCategory = { id: "owner-food-id", name: "Makan & Minum", type: "expense", is_default: true };
+		const customCategory = { id: "custom-food-id", name: "Makan & Minum", type: "expense", is_default: false };
+		const ownerEnvelope = envelope({
+			id: "env-owner", user_id: "owner", parent_category_id: ownerCategory.id,
+			parent_category_name: null, name: "Weekly café",
+		});
+		const customEnvelope = envelope({
+			id: "env-custom", user_id: "someone-else", parent_category_id: customCategory.id,
+			parent_category_name: null, name: "Food & Beverage",
+		});
+		const member = mockTransactionAllocationSync([ownerEnvelope, customEnvelope], [memberCategory]);
+		const owner = mockTransactionAllocationSync([ownerEnvelope, customEnvelope], [ownerCategory], [
+			{ id: foodExpense.id, user_id: "member", type: "expense", nominal: foodExpense.amount,
+				kategori: foodExpense.categoryName, tanggal: foodExpense.date,
+				category_id: memberCategory.id, category_identity: null },
+		]);
+		const attach = (mock: typeof member, data: unknown[]) => Object.assign(mock.supabase, {
+			rpc: jest.fn().mockResolvedValue({ data, error: null }),
+		});
+		const memberClient = attach(member, [
+			{ reference_kind: "envelope", reference_id: ownerEnvelope.id, category_id: ownerCategory.id, ...ownerCategory },
+			{ reference_kind: "envelope", reference_id: customEnvelope.id, category_id: customCategory.id, ...customCategory },
+		]);
+		await syncEnvelopeAllocationForTransaction(memberClient,
+			{ ...foodExpense, categoryId: memberCategory.id, ownerId: "member" }, "member", household);
+
+		const rows = [{ transaction_id: foodExpense.id, envelope_id: ownerEnvelope.id,
+			amount: foodExpense.amount, confidence: 0.98, needs_review: false }];
+		expect(member.envelopeChain.eq.mock.calls).toEqual([["household_id", "home-1"]]);
+		expect(member.insert).toHaveBeenCalledWith(rows);
+
+		const ownerClient = attach(owner, [
+			{ reference_kind: "transaction", reference_id: foodExpense.id, category_id: memberCategory.id, ...memberCategory },
+			{ reference_kind: "envelope", reference_id: customEnvelope.id, category_id: customCategory.id, ...customCategory },
+		]);
+		const ownerContext = { ...household, role: "owner" } as const;
+		await syncEnvelopeAllocationsForBudgetEnvelope(ownerClient, ownerEnvelope, "owner", ownerContext);
+		await syncEnvelopeAllocationsForBudgetEnvelope(ownerClient, customEnvelope, "owner", ownerContext);
+		expect(owner.transactionChain.eq.mock.calls).toEqual([["household_id", "home-1"], ["household_id", "home-1"]]);
+		expect(owner.insert.mock.calls).toEqual([[rows]]);
+	});
+
+	it("does not infer an RLS-hidden linked category from a bilingual household envelope title", async () => {
+		const hidden = envelope({
+			id: "env-hidden", user_id: "owner", parent_category_id: "owner-hidden-food",
+			parent_category_name: null, name: "Makan & Minum",
+		});
+		const memberCategory = { id: "member-food-id", name: "Food & Beverage", is_default: true };
+		const memberTransaction = { id: foodExpense.id, user_id: "member", type: "expense", nominal: foodExpense.amount,
+			kategori: foodExpense.categoryName, tanggal: foodExpense.date,
+			category_id: memberCategory.id, category_identity: memberCategory };
+		const { supabase, insert, transactionChain } = mockTransactionAllocationSync([hidden], [memberCategory], [
+			memberTransaction,
+			{ ...memberTransaction, id: "tx-exact-hidden-id", category_id: hidden.parent_category_id, category_identity: null },
+		]);
+		const client = Object.assign(supabase, { rpc: jest.fn().mockResolvedValue({ data: null, error: { code: "PGRST202" } }) });
+		await syncEnvelopeAllocationForTransaction(client,
+			{ ...foodExpense, categoryId: memberCategory.id }, "member", household);
+		expect(insert).not.toHaveBeenCalled();
+		expect(client.rpc).toHaveBeenCalledTimes(1);
+		await syncEnvelopeAllocationsForBudgetEnvelope(client, hidden, "member", household);
+		expect(transactionChain.eq.mock.calls).toEqual([["household_id", "home-1"], ["created_by", "member"]]);
+		expect(insert).toHaveBeenCalledWith([
+			expect.objectContaining({ transaction_id: "tx-exact-hidden-id", envelope_id: hidden.id }),
+		]);
+	});
 
 	it("charges only the explicitly linked custom category when labels are aliases", async () => {
 		const { supabase, deleteBy, insert } = mockTransactionAllocationSync([
@@ -440,11 +538,32 @@ describe("budget envelope service query builders", () => {
 		]);
 	});
 
-	it("backfills existing matching transactions when a budget envelope is created later", async () => {
-		const calls: string[] = [];
+	it("backfills Tokopedia only to its explicit custom envelope, not to Personal Shopping or an unlinked duplicate", async () => {
+		const category = { id: "custom-tokopedia", name: "Tokopedia", is_default: false };
+		const custom = envelope({ id: "env-tokopedia", parent_category_id: category.id, parent_category_name: category.name });
+		const shopping = envelope({ id: "env-shopping", name: "Personal Shopping", parent_category_id: "default-shopping", parent_category_name: "Personal Shopping", parent_category_is_default: true });
+		const unlinked = envelope({ id: "env-unlinked", name: "Tokopedia", parent_category_id: null, parent_category_name: null });
+		const { supabase, insert, transactionChain } = mockTransactionAllocationSync([custom, shopping, unlinked], [
+			category,
+			{ id: "default-shopping", name: "Personal Shopping", is_default: true },
+		], [{ id: "tx-market", type: "expense", nominal: 35000, kategori: "Tokopedia", tanggal: "2026-05-12", category_id: category.id, category_identity: category }]);
+
+		for (const target of [shopping, unlinked, custom]) {
+			await syncEnvelopeAllocationsForBudgetEnvelope(supabase as never, target, "user-1");
+		}
+		expect(insert.mock.calls).toEqual([[
+			[expect.objectContaining({ transaction_id: "tx-market", envelope_id: "env-tokopedia" })],
+		]]);
+		expect(transactionChain.select).toHaveBeenCalledWith(expect.stringContaining("categories!transactions_category_id_fkey"));
+		expect(transactionChain.is).toHaveBeenCalledWith("household_id", null);
+		expect(transactionChain.eq).toHaveBeenCalledWith("user_id", "user-1");
+	});
+
+	it("backfills text-only legacy rows when the category FK and relationship are not installed yet", async () => {
 		const transactionRows = [
 			{
 				id: "tx-food",
+				user_id: "user-1",
 				type: "expense",
 				nominal: 75000,
 				kategori: "Makan & Minum",
@@ -454,38 +573,14 @@ describe("budget envelope service query builders", () => {
 			},
 			{
 				id: "tx-transport",
+				user_id: "user-1",
 				type: "expense",
 				nominal: 50000,
 				kategori: "Transportasi",
 				tanggal: "2026-05-16",
 			},
 		];
-		const transactionChain: any = {
-			select: jest.fn(() => transactionChain),
-			is: jest.fn(() => transactionChain),
-			eq: jest.fn(() => transactionChain),
-			then: jest.fn((resolve, reject) =>
-				Promise.resolve({ data: transactionRows, error: null }).then(resolve, reject),
-			),
-		};
-		const deleteChain = {
-			eq: jest.fn((key: string, value: string) => {
-				calls.push(`delete:${key}:${value}`);
-				return Promise.resolve({ error: null });
-			}),
-		};
-		const allocationChain = {
-			delete: jest.fn(() => deleteChain),
-			insert: jest.fn((rows) => {
-				calls.push(`insert:${JSON.stringify(rows)}`);
-				return Promise.resolve({ error: null });
-			}),
-		};
-		const supabase = {
-			from: jest.fn((table: string) =>
-				table === "transactions" ? transactionChain : allocationChain,
-			),
-		};
+		const { supabase, deleteBy, insert, transactionChain } = mockTransactionAllocationSync([], [], transactionRows, "text-only");
 
 		await syncEnvelopeAllocationsForBudgetEnvelope(
 			supabase as never,
@@ -498,9 +593,9 @@ describe("budget envelope service query builders", () => {
 			"user-1",
 		);
 
-		expect(calls).toContain("delete:envelope_id:env-food");
-		expect(calls.some((call) => call.includes('"transaction_id":"tx-food"'))).toBe(true);
-		expect(calls.some((call) => call.includes('"transaction_id":"tx-transport"'))).toBe(false);
+		expect(deleteBy).toHaveBeenCalledWith("envelope_id", "env-food");
+		expect(insert).toHaveBeenCalledWith([expect.objectContaining({ transaction_id: "tx-food", amount: 75000 })]);
+		expect(transactionChain.eq.mock.calls).toEqual(Array(3).fill(["user_id", "user-1"]));
 	});
 
 	it("does not allocate when no category matches", async () => {

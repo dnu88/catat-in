@@ -368,12 +368,15 @@ test("createTransaction should include optional fields when provided", async () 
 			wallet_id: "w-1",
 			nominal: 50000,
 			type: "expense",
+			kategori: "Tokopedia",
+			category_id: "custom-tokopedia",
 		};
 		const updated = {
 			...previous,
 			type: "income",
 			nominal: 90000,
 			kategori: "Salary",
+			category_id: null,
 			catatan: "Bonus",
 			tanggal: "2026-05-20",
 		};
@@ -409,6 +412,7 @@ test("createTransaction should include optional fields when provided", async () 
 			type: "income",
 			nominal: 90000,
 			kategori: "Salary",
+			category_id: null,
 			catatan: "Bonus",
 			tanggal: "2026-05-20",
 			updated_by: "user-123",
