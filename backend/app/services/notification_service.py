@@ -198,11 +198,26 @@ def create_notification(
         payload["dedupe_key"] = dedupe_key
 
     try:
+        # Dedupe manually: the unique index on (user_id, dedupe_key) is partial,
+        # so PostgREST cannot infer it for ON CONFLICT (Postgres error 42P10) and
+        # the previous upsert path silently failed for every notification.
+        if dedupe_key:
+            existing = (
+                client.table("notifications")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("dedupe_key", dedupe_key)
+                .limit(1)
+                .execute()
+            )
+            rows = getattr(existing, "data", None)
+            if isinstance(rows, list) and rows:
+                return None
+
         result = (
             client.table("notifications")
-            .upsert(payload, on_conflict="user_id,dedupe_key")
+            .insert(payload)
             .select("*")
-            .limit(1)
             .execute()
         )
         rows = getattr(result, "data", None)

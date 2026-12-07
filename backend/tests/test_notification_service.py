@@ -187,13 +187,28 @@ def test_create_notification_returns_none_when_client_unavailable():
     assert result is None
 
 
+def _two_step_client(first_data, insert_data=None, insert_error=None):
+    """Client mock for create_notification's dedupe check + insert sequence."""
+    dedupe_check = _chain_mock(first_data)
+    insert_chain = MagicMock()
+    insert_chain.insert.return_value = insert_chain
+    insert_chain.select.return_value = insert_chain
+    insert_chain.execute.return_value = MagicMock(data=insert_data or [])
+    if insert_error is not None:
+        insert_chain.execute.side_effect = insert_error
+
+    client = MagicMock()
+    client.table.side_effect = [dedupe_check._t, insert_chain]  # type: ignore[attr-defined]
+    return client, insert_chain
+
+
 def test_create_notification_uses_dedupe_key():
     """Notification created with dedupe_key is inserted and returned."""
     prefs = {"enabled": True, "budget_alert_enabled": True}
     created = {"id": "n1", "type": "budget_threshold", "title": "Test", "body": "body"}
-    fake = _chain_mock([created])
+    client, _ = _two_step_client([], insert_data=[created])
     with patch.object(ns, "get_preferences", return_value=prefs), \
-         _patch_supabase_client(fake):
+         _patch_supabase_client(client):
         result = ns.create_notification(
             "u1", "budget_threshold", "Test", "body",
             dedupe_key="budget_threshold:b1:2026-06:80",
@@ -202,17 +217,48 @@ def test_create_notification_uses_dedupe_key():
     assert result["id"] == "n1"
 
 
-def test_create_notification_skips_when_dedupe_conflict():
-    """When dedupe insert returns empty (conflict), return None."""
+def test_create_notification_skips_when_dedupe_row_exists():
+    """An existing row for the same dedupe_key short-circuits before insert."""
     prefs = {"enabled": True, "budget_alert_enabled": True}
-    fake = _chain_mock([])
+    client, insert_chain = _two_step_client([{"id": "existing"}], insert_data=[{"id": "new"}])
     with patch.object(ns, "get_preferences", return_value=prefs), \
-         _patch_supabase_client(fake):
+         _patch_supabase_client(client):
         result = ns.create_notification(
             "u1", "budget_threshold", "Test", "body",
             dedupe_key="budget_threshold:b1:2026-06:80",
         )
     assert result is None
+    insert_chain.insert.assert_not_called()
+
+
+def test_create_notification_returns_none_on_insert_conflict():
+    """A unique-violation on insert (race) degrades to None, not an exception."""
+    prefs = {"enabled": True, "budget_alert_enabled": True}
+    client, _ = _two_step_client([], insert_error=Exception("23505 duplicate key"))
+    with patch.object(ns, "get_preferences", return_value=prefs), \
+         _patch_supabase_client(client):
+        result = ns.create_notification(
+            "u1", "budget_threshold", "Test", "body",
+            dedupe_key="budget_threshold:b1:2026-06:80",
+        )
+    assert result is None
+
+
+def test_create_notification_without_dedupe_key_inserts_directly():
+    """Without a dedupe_key there is no pre-check query: one table() call only."""
+    prefs = {"enabled": True, "budget_alert_enabled": True}
+    insert_chain = MagicMock()
+    insert_chain.insert.return_value = insert_chain
+    insert_chain.select.return_value = insert_chain
+    insert_chain.execute.return_value = MagicMock(data=[{"id": "n2"}])
+    client = MagicMock()
+    client.table.return_value = insert_chain
+    with patch.object(ns, "get_preferences", return_value=prefs), \
+         _patch_supabase_client(client):
+        result = ns.create_notification("u1", "budget_threshold", "Test", "body")
+    assert result is not None
+    assert result["id"] == "n2"
+    assert client.table.call_count == 1
 
 
 # ---------------------------------------------------------------------------
